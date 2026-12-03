@@ -13,7 +13,9 @@ from .training_helperfuns import EarlyStopping
 import torch.optim as optim
 from .training_dataclasses import ModelContext
 from model.forecast import GraphSatelliteBackgroundPredictor
-from gates.data.far_field import far_field_context, append_far_field_to_inputs
+# gates/data/far_field.py (the optional "far_field" input block) is imported where it is used, in
+# load_GATES_month_with_bg: the file is not part of this branch, and importing it here made this
+# whole module (and every trainer that uses it) fail to import.
 
 
 class LoadSquareSatelliteDataWithBCs(LoadSquareSatelliteData):
@@ -181,6 +183,11 @@ def load_GATES_month_with_bg(region, year, month, base_params, input_variables, 
     # handled below, see gates/data/far_field.py)
     inputs, data = get_square_satellite_inputs_v2(data, **input_variables, verbose=verbose)
     if far_field_cfg:
+        try:
+            from gates.data.far_field import far_field_context, append_far_field_to_inputs
+        except ImportError as e:
+            raise ImportError('the "far_field" block of "variables" needs gates/data/far_field.py, '
+                              "which is missing from this checkout") from e
         context = far_field_context(data.met_file, inputs.fp_time.values, far_field_cfg,
                                     interp_to=input_variables.get("interp_to"), verbose=verbose)
         inputs = append_far_field_to_inputs(inputs, context)
