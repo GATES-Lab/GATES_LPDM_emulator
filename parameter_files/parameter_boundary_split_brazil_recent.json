@@ -1,0 +1,98 @@
+{
+    "_comment": "Background-only model in the configuration of the recent dual-head experiments (b5bn runs dual_*_nopos_td24_48_72_*): met at t, t-6, t-12, t-24, t-48 and t-72 h (309 channels, no position channels) and the enlarged trunk (MLP width 64, residual processor blocks, two-way release edges). Train 2013-2015 (every 2nd BRAZIL sounding, 22,490), validation 2016 (every 10th, 2,173), test 2017 (every 2nd, 11,176). Optimisation as parameter_boundary_split_brazil_allsoundings.json in optimizer steps: 2 GPUs x 128 = 256 soundings per step, AdamW 1e-3, cosine schedule, 200 epochs x 87 steps = 17,400 steps (there 100 x 175), warm-up 10 epochs = 870 steps (there 875). The inputs stay in host memory (data_on_device false): 64.7 GiB of training inputs and a batch of 128 do not fit one GPU together, and taking a batch from host memory costs about 10 ms. Variants: experiments_boundary_split_brazil_recent.json. See How_Tos/HOW_TO_BOUNDARIES.md.",
+
+    "model_name": "boundary_split_brazil_recent",
+    "model_type": "BackgroundEmulator",
+    "verbose": false,
+    "seed": 31,
+
+    "cached_months": {
+        "train": {
+            "dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/9df6f8adf9dea64f",
+            "years": ["2013", "2014", "2015"]
+        },
+        "val": {
+            "dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/00d4083650418ff0",
+            "years": ["2016"]
+        },
+        "test": {
+            "dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/9df6f8adf9dea64f",
+            "years": ["2017"]
+        }
+    },
+
+    "background_setup": {
+        "detrend": true,
+        "use_auxiliary_bc": true,
+        "auxilary_bc_levels": [4, 5, 6, 7],
+        "per_boundary_detrend": "none",
+        "scalar_inputs": []
+    },
+
+    "input_scaler": {
+        "scaler": "DefaultInputsScaler",
+        "fit_on_subsample": 0.7,
+        "scaler_params": {}
+    },
+
+    "distributed": {
+        "num_gpus": 2
+    },
+
+    "dataloader": {
+        "batch_size": 128,
+        "test_batch_size": 128,
+        "data_on_device": false,
+        "threads": 6
+    },
+
+    "model_parameters": {
+        "decoder": "conv",
+        "num_classes": 1,
+        "num_blocks": 4,
+        "node_dim": 64,
+        "edge_dim": 64,
+        "hidden_layers_processor_node": 2,
+        "hidden_layers_processor_edge": 2,
+        "hidden_layers_decoder": 2,
+        "hidden_dim_processor_node": 64,
+        "hidden_dim_processor_edge": 64,
+        "hidden_dim_decoder": 64,
+        "resolution": 4,
+        "output_dim": 8,
+        "residuals": true,
+        "attention": false,
+        "release_edges": "both"
+    },
+
+    "learning_rate": 1e-3,
+
+    "optimizer": {
+        "name": "adamw"
+    },
+
+    "lr_schedule": {
+        "name": "cosine",
+        "warmup_epochs": 10
+    },
+
+    "use_wandb": true,
+    "wandb": {
+        "project": "BoundaryCondition-Training",
+        "entity": "gates-lab",
+        "group": "recent_config_2013-2015",
+        "tags": ["Brazil", "bc", "validation-split", "recent-config"]
+    },
+
+    "epochs": {
+        "training": 200,
+        "patience": 200,
+        "model_save": 50
+    },
+
+    "loss_functions": {
+        "criterion": "torch.nn.MSELoss",
+        "criterion_test": "torch.nn.MSELoss",
+        "sum_weight": 0.0
+    }
+}

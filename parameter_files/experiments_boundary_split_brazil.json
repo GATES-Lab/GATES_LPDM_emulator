@@ -1,0 +1,30 @@
+{
+    "experiments": [
+        {
+            "name": "single",
+            "overrides": {}
+        },
+        {
+            "name": "four_raw",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "none"
+            }
+        },
+        {
+            "name": "four_ratio",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "ratio"
+            }
+        },
+        {
+            "name": "four_ratio_sum10",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "ratio",
+                "loss_functions.sum_weight": 10.0
+            }
+        }
+    ]
+}

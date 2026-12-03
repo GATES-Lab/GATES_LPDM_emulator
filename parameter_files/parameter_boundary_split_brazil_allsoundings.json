@@ -1,0 +1,101 @@
+{
+    "model_name": "boundary_split_brazil_all",
+    "model_type": "BackgroundEmulator",
+    "verbose": false,
+    "seed": 31,
+
+    "cached_months": {
+        "train": {
+            "dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+            "years": ["2013", "2014", "2015"]
+        },
+        "val": {
+            "dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/b053efb56d63265d",
+            "years": ["2016"]
+        },
+        "test": {
+            "dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+            "years": ["2017"]
+        }
+    },
+
+    "input_channels": {
+        "drop": [
+            {"variable": "wind_speed", "levels": [9, 15, 21, 42]},
+            {"variable": "wind_angle", "levels": [9, 15, 21, 42]}
+        ]
+    },
+
+    "background_setup": {
+        "detrend": true,
+        "use_auxiliary_bc": true,
+        "auxilary_bc_levels": [4, 5, 6, 7],
+        "per_boundary_detrend": "none"
+    },
+
+    "input_scaler": {
+        "scaler": "DefaultInputsScaler",
+        "fit_on_subsample": 0.7,
+        "scaler_params": {}
+    },
+
+    "distributed": {
+        "num_gpus": 4
+    },
+
+    "dataloader": {
+        "batch_size": 64,
+        "test_batch_size": 256,
+        "data_on_device": true,
+        "threads": 6
+    },
+
+    "model_parameters": {
+        "decoder": "conv",
+        "num_classes": 1,
+        "num_blocks": 4,
+        "node_dim": 64,
+        "edge_dim": 64,
+        "hidden_layers_processor_node": 2,
+        "hidden_layers_processor_edge": 2,
+        "hidden_layers_decoder": 1,
+        "hidden_dim_processor_node": 16,
+        "hidden_dim_processor_edge": 16,
+        "hidden_dim_decoder": 16,
+        "resolution": 4,
+        "output_dim": 8,
+        "residuals": false,
+        "attention": false
+    },
+
+    "learning_rate": 1e-3,
+
+    "optimizer": {
+        "name": "adamw"
+    },
+
+    "lr_schedule": {
+        "name": "cosine",
+        "warmup_epochs": 5
+    },
+
+    "use_wandb": true,
+    "wandb": {
+        "project": "BoundaryCondition-Training",
+        "entity": "gates-lab",
+        "group": "all_soundings_2013-2015",
+        "tags": ["Brazil", "bc", "validation-split", "all-soundings"]
+    },
+
+    "epochs": {
+        "training": 100,
+        "patience": 100,
+        "model_save": 50
+    },
+
+    "loss_functions": {
+        "criterion": "torch.nn.MSELoss",
+        "criterion_test": "torch.nn.MSELoss",
+        "sum_weight": 0.0
+    }
+}

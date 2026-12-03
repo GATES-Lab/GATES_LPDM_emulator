@@ -1,0 +1,322 @@
+{
+    "_comment": "Variants of parameter_boundary_split_brazil_recent.json, all on the same soundings (train 2013-2015 every 2nd, validation 2016 every 10th, test 2017 every 2nd) and with the same optimisation. single / four_ratio_sum10 / four_share: the recent configuration with one output, four outputs (contribution / reference, loss term on the sum) and four outputs as background x share. *_scalars: plus the position and time of year of the sounding as scalar inputs. wide_3times_*: the enlarged trunk on the inputs of the paper's model (met at t, t-6, t-12 h, with position channels). paper_*: the paper's trunk on the paper's inputs. *_ctx100 / *_ctx150 / *_ctx100_150: plus coarse context grids around the window (the 100 x 100 window in 2 x 2 blocks, the 150 x 150 window in 3 x 3 blocks, or both), read from the months of parameter_dual_brazil_f2_nolatlon_td24_48_72_ctx100_150_cache.json; *_ctx100_150 holds 193 GiB of training inputs and needs the host memory of 4 GPUs (OVERRIDES='distributed={\"num_gpus\":4} dataloader.batch_size=64', sbatch --gpus=4).",
+    "experiments": [
+        {
+            "name": "single",
+            "overrides": {}
+        },
+        {
+            "name": "four_ratio_sum10",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "ratio",
+                "loss_functions.sum_weight": 10.0
+            }
+        },
+        {
+            "name": "four_share",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "share"
+            }
+        },
+        {
+            "name": "single_scalars",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ]
+            }
+        },
+        {
+            "name": "four_ratio_sum10_scalars",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "ratio",
+                "loss_functions.sum_weight": 10.0,
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ]
+            }
+        },
+        {
+            "name": "four_share_scalars",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "share",
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ]
+            }
+        },
+        {
+            "name": "wide_3times_single",
+            "overrides": {
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.train.every": 2,
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/b053efb56d63265d",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.test.every": 2,
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "wind_speed",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        },
+                        {
+                            "variable": "wind_angle",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "paper_single",
+            "overrides": {
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.train.every": 2,
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/b053efb56d63265d",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.test.every": 2,
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "wind_speed",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        },
+                        {
+                            "variable": "wind_angle",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        }
+                    ]
+                },
+                "model_parameters.hidden_dim_processor_node": 16,
+                "model_parameters.hidden_dim_processor_edge": 16,
+                "model_parameters.hidden_dim_decoder": 16,
+                "model_parameters.hidden_layers_decoder": 1,
+                "model_parameters.residuals": false,
+                "model_parameters.release_edges": false
+            }
+        },
+        {
+            "name": "paper_four_ratio_sum10",
+            "overrides": {
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.train.every": 2,
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/b053efb56d63265d",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.test.every": 2,
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "wind_speed",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        },
+                        {
+                            "variable": "wind_angle",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        }
+                    ]
+                },
+                "model_parameters.hidden_dim_processor_node": 16,
+                "model_parameters.hidden_dim_processor_edge": 16,
+                "model_parameters.hidden_dim_decoder": 16,
+                "model_parameters.hidden_layers_decoder": 1,
+                "model_parameters.residuals": false,
+                "model_parameters.release_edges": false,
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "ratio",
+                "loss_functions.sum_weight": 10.0
+            }
+        },
+        {
+            "name": "paper_four_share",
+            "overrides": {
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.train.every": 2,
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/b053efb56d63265d",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1441ad3dfb0fc802",
+                "cached_months.test.every": 2,
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "wind_speed",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        },
+                        {
+                            "variable": "wind_angle",
+                            "levels": [
+                                9,
+                                15,
+                                21,
+                                42
+                            ]
+                        }
+                    ]
+                },
+                "model_parameters.hidden_dim_processor_node": 16,
+                "model_parameters.hidden_dim_processor_edge": 16,
+                "model_parameters.hidden_dim_decoder": 16,
+                "model_parameters.hidden_layers_decoder": 1,
+                "model_parameters.residuals": false,
+                "model_parameters.release_edges": false,
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "share"
+            }
+        },
+        {
+            "name": "single_scalars_ctx100",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "ctx150_*"
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "single_scalars_ctx150",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "ctx100_*"
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "single_scalars_ctx100_150",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d"
+            }
+        },
+        {
+            "name": "four_share_scalars_ctx100",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "share",
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "ctx150_*"
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "four_share_scalars_ctx150",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "share",
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "ctx100_*"
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "four_share_scalars_ctx100_150",
+            "overrides": {
+                "model_parameters.num_classes": 4,
+                "background_setup.per_boundary_detrend": "share",
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d"
+            }
+        }
+    ]
+}

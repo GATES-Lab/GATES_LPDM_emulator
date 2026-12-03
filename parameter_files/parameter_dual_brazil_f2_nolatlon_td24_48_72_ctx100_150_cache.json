@@ -1,0 +1,222 @@
+{
+    "model_name": "dual_brazil_f2_nopos_td24_48_72_ctx100_150_cache",
+    "model_type": "DualForecaster",
+    "verbose": true,
+    "parallel_loading": true,
+    "load_into_memory": true,
+    "data_dirs": {
+        "met_datadir": "/projects/u6za/data/met_archive_zarr/SOUTHAMERICA/SOUTHAMERICA_Met_"
+    },
+    "train_load_data": {
+        "years": [
+            "2013",
+            "2014",
+            "2015",
+            "2017"
+        ],
+        "months": [
+            "01",
+            "02",
+            "03",
+            "04",
+            "05",
+            "06",
+            "07",
+            "08",
+            "09",
+            "10",
+            "11",
+            "12"
+        ],
+        "freq": 2,
+        "region": "BRAZIL",
+        "size": 50,
+        "met_args": {
+            "met_levels": [
+                3,
+                9,
+                15,
+                21,
+                30,
+                42,
+                51
+            ],
+            "met_variables": [
+                "x_wind",
+                "y_wind",
+                "upward_air_velocity",
+                "air_temperature",
+                "air_pressure",
+                "atmosphere_boundary_layer_thickness",
+                "surface_air_pressure"
+            ]
+        },
+        "crop_met": false,
+        "input_domain": {
+            "size": 150,
+            "mode": "native_and_coarse",
+            "coarse_sizes": [
+                100,
+                150
+            ]
+        }
+    },
+    "test_load_data": {
+        "years": [
+            "2016"
+        ],
+        "months": [
+            "01",
+            "02",
+            "03",
+            "04",
+            "05",
+            "06",
+            "07",
+            "08",
+            "09",
+            "10",
+            "11",
+            "12"
+        ],
+        "freq": 10,
+        "region": "BRAZIL"
+    },
+    "background_setup": {
+        "detrend": true,
+        "use_auxiliary_bc": true,
+        "auxilary_bc_levels": [
+            4,
+            5,
+            6,
+            7
+        ]
+    },
+    "variables": {
+        "met_variables": [
+            "x_wind",
+            "y_wind",
+            "upward_air_velocity",
+            "air_temperature",
+            "air_pressure",
+            "atmosphere_boundary_layer_thickness",
+            "surface_air_pressure"
+        ],
+        "met_levels": [
+            3,
+            9,
+            15,
+            21,
+            30,
+            42,
+            51
+        ],
+        "static_variables": [
+            "x_coords",
+            "y_coords",
+            "topog",
+            "normalised_time_of_year",
+            "normalised_day_of_year"
+        ],
+        "time_deltas": [
+            6,
+            12,
+            24,
+            48,
+            72
+        ],
+        "add_wind_direction": true,
+        "interp_to": "3h",
+        "load_into_memory": true
+    },
+    "input_scaler": {
+        "scaler": "DefaultInputsScaler",
+        "fit_on_subsample": 0.7,
+        "scaler_params": {}
+    },
+    "fp_scaler": {
+        "scaler": "LogAndShiftFpScaler",
+        "scaler_params": {}
+    },
+    "dataloader": {
+        "batch_size": 32,
+        "test_batch_size": 5,
+        "nans_to_zeros": true,
+        "dataloader_params": {
+            "prefetch_factor": 2,
+            "num_workers": 2,
+            "persistent_workers": true,
+            "multiprocessing_context": "forkserver"
+        }
+    },
+    "model_parameters": {
+        "decoder": "conv",
+        "num_classes": 1,
+        "fp_output_dim": 1,
+        "num_blocks": 4,
+        "node_dim": 64,
+        "edge_dim": 64,
+        "hidden_layers_processor_node": 2,
+        "hidden_layers_processor_edge": 2,
+        "hidden_layers_decoder": 1,
+        "hidden_dim_processor_node": 16,
+        "hidden_dim_processor_edge": 16,
+        "hidden_dim_decoder": 16,
+        "resolution": 4,
+        "output_dim": 8,
+        "residuals": false,
+        "attention": false
+    },
+    "learning_rate": 5e-05,
+    "use_wandb": false,
+    "wandb": {
+        "project": "Dual-FP-BG-Training",
+        "entity": "gates-lab",
+        "group": "isambard_time_horizon",
+        "tags": [
+            "Brazil",
+            "gpu",
+            "dual",
+            "zarr",
+            "isambard",
+            "data_cache",
+            "4yr_f2",
+            "batch128",
+            "time_horizon",
+            "td24_48_72"
+        ],
+        "notes": "TIME HORIZON of the met input, continued (experiment summary section 38): met at t, t-6, t-12, t-24, t-48 AND t-72 h (6 x 51 + 3 static = 309 channels, 325 features); variables.time_deltas [6, 12, 24, 48, 72] instead of the control's [6, 12] (the section-37 best model (t-24 & t-48 h) plus t-72 h: does the horizon ladder continue beyond 48 h). Everything else = the section-31 control 7031102_input_res_control_native50x50_300ep (6ltc45dy) and the section-37 arms: native 50 x 50 inputs, 50 x 50 footprint, BRAZIL 2013 + 2014 + 2015 + 2017 at freq 2 from the month cache (own cache: the time deltas are part of the key), test BRAZIL 2016 freq 10, no position channels, no mirror, no mass term, enlarged trunk (width64 / 4 residual blocks) with two-way release edges, 4 GPUs x per-GPU batch 32 = effective batch 128, constant LRs trunk/fp 5e-5, bg 5e-6, bg weight 0.1, deterministic, seed 34. The month loader reads a margin of met before the first of the month (largest lag + 6 h = 78 h here; December of the previous year's store for January), so the first footprints of each month keep their lagged inputs and the sample set is the control's (33,666 + 2,173). Epochs set in the experiments file.",
+        "mode": "offline"
+    },
+    "epochs": {
+        "training": 201,
+        "visualize": 25,
+        "patience": 201,
+        "model_save": 25
+    },
+    "loss_functions": {
+        "fp_criterion": "gates_losses.PixelWeightedMSELoss",
+        "fp_criterion_test": "gates_losses.MSELoss",
+        "fp_criterion_params": {
+            "weight_label": "fp_original",
+            "transform_fn": "scale_and_shift",
+            "w": 1000,
+            "a": 0.5
+        },
+        "fp_criterion_test_params": {},
+        "bg_criterion": "torch.nn.MSELoss",
+        "bg_criterion_test": "torch.nn.MSELoss",
+        "bg_criterion_params": {},
+        "bg_loss_weight": 0.1
+    },
+    "bg_schedule": {
+        "freeze_epoch": null,
+        "refit_start_epoch": null
+    },
+    "deterministic": true,
+    "_comment": "CACHE BUILD ONLY (prepare_dual_data_cache.py): the BRAZIL months of the recent configuration (met at t, t-6, t-12, t-24, t-48, t-72 h; no position channels) with two coarse context grids, input_domain {size 150, native_and_coarse, coarse_sizes [100, 150]}: the usual 309 channels plus the 100 x 100 window in 2 x 2 blocks (ctx100_*, 307 channels) and the 150 x 150 window in 3 x 3 blocks (ctx150_*, 307 channels) = 923 channels. Train split = 2013, 2014, 2015 and 2017 at every 2nd sounding, test split = 2016 at every 10th: the soundings of the caches 9df6f8adf9dea64f and 00d4083650418ff0 that parameter_boundary_split_brazil_recent.json reads. The background-only trainer (train_boundary_split_model.py) reads these months by directory and chooses the grids with input_channels.drop; see How_Tos/HOW_TO_BOUNDARIES.md. Copied from the b5bn file parameter_dual_brazil4yr_f2_nolatlon_td24_48_72_2013-14-15-17_test2016.json with the u6za data paths; the model and training blocks are not used by the cache build.",
+    "data_cache": {
+        "enabled": true,
+        "dir": "/projects/public/u6za/Nawid/gates_data_cache"
+    }
+}

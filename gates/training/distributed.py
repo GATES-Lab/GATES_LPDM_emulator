@@ -348,6 +348,32 @@ def _free_port():
         return s.getsockname()[1]
 
 
+def spawn_workers(worker, num_gpus, args):
+    """Spawn ranks 1..num_gpus-1 and join the process group as rank 0.
+
+    Each worker process runs ``worker(local_index, num_gpus, init_method, *args)`` with
+    ``local_index`` = rank - 1; it has to call :func:`join_process_group` with its rank and
+    :func:`leave_process_group` when it is done. Tensors in ``args`` that are in shared memory
+    are mapped by the workers, not copied. Returns the :class:`DistributedRun` of the workers.
+    """
+    import torch.multiprocessing as mp
+
+    init_method = f"tcp://127.0.0.1:{_free_port()}"
+    context = mp.spawn(worker, nprocs=num_gpus - 1, join=False, args=(num_gpus, init_method, *args))
+    run = DistributedRun(context)
+    try:
+        _init_process_group(0, num_gpus, init_method)
+    except BaseException:
+        run.abort()
+        raise
+    return run
+
+
+# public names for trainers that bring their own worker function (see spawn_workers)
+join_process_group = _init_process_group
+leave_process_group = _shutdown_process_group
+
+
 def start_workers(trainer_module_name, num_gpus, parameters, training_ctx, paths_ctx,
                   train_tensors, test_tensors, run_kwargs):
     """Spawn ranks 1..num_gpus-1 and join the process group as rank 0.
@@ -357,19 +383,8 @@ def start_workers(trainer_module_name, num_gpus, parameters, training_ctx, paths
     ``test_fp_dataset=None``). Returns ``(DistributedRun, train_loader, test_loader)`` with
     rank 0's shard loaders.
     """
-    import torch.multiprocessing as mp
-
-    init_method = f"tcp://127.0.0.1:{_free_port()}"
-    context = mp.spawn(
-        _worker, nprocs=num_gpus - 1, join=False,
-        args=(num_gpus, init_method, trainer_module_name, parameters, training_ctx, paths_ctx,
-              train_tensors, test_tensors, run_kwargs))
-    run = DistributedRun(context)
-    try:
-        _init_process_group(0, num_gpus, init_method)
-    except BaseException:
-        run.abort()
-        raise
+    run = spawn_workers(_worker, num_gpus, (trainer_module_name, parameters, training_ctx, paths_ctx,
+                                            train_tensors, test_tensors, run_kwargs))
     train_loader = InMemoryBatchLoader(train_tensors, 0, num_gpus)
     test_loader = InMemoryBatchLoader(test_tensors, 0, num_gpus, pad=True)
     if train_loader.n_dropped:

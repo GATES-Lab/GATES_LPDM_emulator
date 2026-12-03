@@ -33,8 +33,8 @@ Plus the following parameters in the existing section `"model_parameters"`
         "num_classes":1,
         ...
 ```
-If the `"decoder"` parameter is `"conv"`, the model `GraphSatelliteForecasterConvClassifier` is used, where the decoder 
-1) uses an MLP to translate from the mesh to the regular grid 
+If the `"decoder"` parameter is `"conv"`, the decoder `SatelliteDecoderConvPredictor` is used, which
+1) goes from the mesh to the regular grid with a distance-weighted mean of the 3 nearest mesh nodes of each cell (no MLP: the decoder's `node_decoder` MLP is built but never called, so `"output_dim"`, `"hidden_dim_decoder"` and `"hidden_layers_decoder"` have no effect with this decoder)
 2) the grid is formatted as an image of size `(S,S,node_dim)` 
 3) the grid is passed through a CNN block of `stride=2`, so that `(S,S,node_dim) -> (S/2, S/2, 32) ->  (S/4, S/4, 8)` (parameters `stride=2`, `conv_hidden_channels = 32` and `conv_out_channels = 8` are hardcoded)
 4) The output is flattened into conv_out_channels * S/4 * S/4 and passed through a linear layer, that produces the prediction
@@ -44,7 +44,7 @@ If the `"decoder"` parameter is anything else, the decoder
 2) the grid (after step 1 above) is flattened (shape `(size·size·output_dim)`)
 3) the flattened vector is passed through a linear layer, that produces the prediction
 
-The parameter `"num_classes"` determines whether the baselines are predicted as the sum of all sides (if `num_classes=1`) or one for each side (if `"num_classes"=4`, currently untested!).
+The parameter `"num_classes"` determines whether the baselines are predicted as the sum of all sides (if `num_classes=1`) or one for each side (if `"num_classes"=4`). With `train_boundary_model.py` the four-output path is still untested, and with `"detrend": true` it subtracts the full reference from each of the four values (see the next section). Four outputs have been trained and scored with `train_boundary_split_model.py`, described below.
 
 **Launching training**
 
@@ -55,3 +55,580 @@ Launch the train file with `python train_boundary_model.py parameter_template_bo
 
 Launch a prediction run with the following command, where `trained_model_20260520_144557` is the name of your trained model which should be at `save_models_dir` in `config.yaml` (or pass a specific model path with arg `--model_path /path/to/folder/`)
 ```python predict_boundary_model.py  --test_year 2016   --reference_model trained_model_20260520_144557   --checkpoint best ```
+
+
+## Background-only training with a validation year: one output or one per boundary
+
+`train_boundary_split_model.py` trains the same background-only model
+(`GraphSatelliteBackgroundPredictor`, no footprint head) with three data splits:
+
+- the checkpoints are chosen on a **validation** split;
+- the **test** split is read once, after training, to score them;
+- the training soundings are reshuffled every epoch (`train_boundary_model.py` shuffles once and
+  then repeats the same batches, and it stops early and saves `_best.pt` on the test loss).
+
+It predicts either the summed background (`"num_classes": 1`) or the contribution of each boundary
+(`"num_classes": 4`), and reports every score in ppb, for each output and for their sum.
+
+Two parameter files are kept as examples: `parameter_boundary_split_brazil.json` (the paper's
+model and inputs; `..._allsoundings.json` is the same on every sounding with larger batches) and
+`parameter_boundary_split_brazil_recent.json` (the configuration of the recent dual-head
+experiments: six met times and the enlarged trunk; described [below](#the-recent-configuration-six-met-times-and-the-enlarged-trunk)).
+
+### What the four outputs are
+
+`calculate_bg` gives the contribution of each boundary to the background of a sounding
+(boundary sensitivity x CAMS mole fraction, summed over that curtain). The four add up to the
+background. Each is close to (share of the sensitivity that leaves through that boundary) x
+(about 1800 ppb): for BRAZIL the east and west contributions vary by about 500 ppb from sounding to
+sounding, while their sum varies by about 20 ppb.
+
+With `"detrend": true` the month loader subtracts the reference (mean of the southern curtain at
+1.5 km) from **all five** variables, so a detrended month holds `contribution - reference` for each
+boundary, and those four values add up to `summed - 4 x reference`. `gates/data/boundary_targets.py`
+undoes this (`split_reference`) and builds the targets:
+
+| `num_classes` | setting | target |
+|---|---|---|
+| 1 | `"detrend": true` | summed background minus the reference (the paper's target) |
+| 1 | `"detrend": false` | summed background |
+| 4 | `"per_boundary_detrend": "none"` | the four contributions [mol/mol], not detrended |
+| 4 | `"per_boundary_detrend": "ratio"` | each contribution divided by the reference |
+| 4 | `"per_boundary_detrend": "share"` | the target of the one-output model, and the share of each boundary in the background (contribution / summed background) |
+
+`"ratio"` and `"share"` are choices made for this trainer, not something the paper describes. The
+reasoning behind `"ratio"`: the growth of methane multiplies a boundary's contribution (share x mole fraction), so dividing
+by the reference removes it from all four targets, and the prediction is turned back into mol/mol
+with the reference alone, which is known from the CAMS curtain at prediction time. Subtracting
+the trend from one boundary exactly would need that boundary's share of the sensitivity.
+
+Only the targets are detrended. The auxiliary CAMS values (`"use_auxiliary_bc"`: the mole
+fractions at the midpoint of each boundary at the levels of `"auxilary_bc_levels"`) go to the
+network as they are in the curtain files, standardised with one mean and one standard deviation
+of the training split (`norm_vals_*.json`, `"auxiliary"`).
+
+With `"none"` and `"ratio"` the four outputs share one normalisation (one mean and one standard
+deviation, as `normalize_boundary_data` does), so the loss weights their errors equally in ppb.
+`"loss_functions": {"sum_weight": w}` adds `w x mean((sum of outputs - sum of targets)^2)` to the
+loss, which penalises errors of the summed background directly (four outputs only; 0 = off).
+
+**`"share"`: the background and how it divides.** With `"none"` and `"ratio"` the background is the
+sum of four predictions whose errors are each about ten times the error wanted for the sum, so
+the sum is only good when those errors cancel. With `"share"` the network has five outputs: the
+background (the one-output target, standardised as there) and one logit per boundary. The shares
+are the softmax of the logits, and
+
+    contribution of a boundary = predicted background x its share,
+
+so the four reported values add up to the predicted background exactly, and the summed
+background is predicted as by the one-output model. The loss is
+
+    criterion(background) + share_weight x KL(true shares || predicted shares)
+
+(`"loss_functions": {"share_weight": w}`, default 1; `sum_weight` is refused, it has nothing to
+do). The Kullback-Leibler divergence is used instead of a squared error on the shares because its
+gradient with respect to a logit is (predicted share - true share) whatever the prediction, while
+a squared error through the softmax has a vanishing gradient when a share is predicted near 0 or
+1, and shares near 0 and 1 are common (BRAZIL 2013-2015: mean shares north 0.016, south 0.011,
+east 0.36, west 0.61; for half of the soundings one boundary gives more than 80 % of the
+background, for a third more than 90 %; 10 % / 18 % of the soundings have a north / south share
+of exactly 0). The shares are fractions of the background mole fraction, not of the sensitivity:
+the two differ by the ratio of a boundary's mean mole fraction to the background (a few per
+cent). The validation loss (checkpoint `_best.pt`) is the same sum; the divergence alone is in
+the history as `val_share_divergence`.
+
+### Parameter file
+
+Example: `parameter_files/parameter_boundary_split_brazil.json`, with the variants in
+`parameter_files/experiments_boundary_split_brazil.json`. Keys that differ from
+`train_boundary_model.py`:
+
+```
+"cached_months": {
+    "train": {"dir": "<cache>/BRAZIL/<key>", "years": ["2013", "2014", "2015"], "every": 3},
+    "val":   {"dir": "<cache>/BRAZIL/<key>", "years": ["2016"]},
+    "test":  {"dir": "<cache>/BRAZIL/<key>", "years": ["2017"]}
+},
+"input_channels": {"drop": [{"variable": "wind_speed", "levels": [9, 15, 21, 42]}]},
+"background_setup": {"detrend": true, "use_auxiliary_bc": true, "auxilary_bc_levels": [4, 5, 6, 7],
+                     "per_boundary_detrend": "none", "scalar_inputs": []},
+"dataloader": {"batch_size": 5, "test_batch_size": 5, "data_on_device": true, "threads": 6},
+"loss_functions": {"criterion": "torch.nn.MSELoss", "criterion_test": "torch.nn.MSELoss", "sum_weight": 0.0}
+```
+
+- **`cached_months`**: the data are read from months of the month cache
+  ([HOW_TO_LARGE_DATASETS.md](HOW_TO_LARGE_DATASETS.md)), named by their directory
+  `<cache>/<REGION>/<key>`. `every` keeps every k-th cached sounding of each month (from `offset`),
+  as the loader's `freq` does; `months` defaults to all twelve. The splits must not share a year,
+  and their months must have been loaded with the same settings apart from `freq`
+  (`config.json` of the directory; it is saved with the run). Build missing months with
+  `prepare_dual_data_cache.py`.
+- **`input_channels.drop`**: leaves cached channels out, by variable and (optionally) level. The
+  example drops the wind speed and angle at four levels, which leaves the 138 meteorological and
+  static channels of the paper's model. `variable` may be a shell-style pattern:
+  `{"variable": "ctx150_*"}` drops every variable whose name starts with `ctx150_`, i.e. one coarse
+  context grid (see [below](#coarse-context-grids-around-the-window)). Dropped channels are never
+  read into memory.
+- **`background_setup.scalar_inputs`**: values known for a sounding as a whole, given to the network
+  as the auxiliary CAMS values are (channels that are constant over the window). Any of
+  `"release_lat"`, `"release_lon"` (position of the sounding in degrees, standardised with the mean
+  and standard deviation of the training split, which are saved in `norm_vals_*.json` under
+  `"scalars"`) and `"day_of_year"` (two columns: sine and cosine of 2 pi x the fraction of the
+  calendar year elapsed at the sounding time). Default: none. Why: the model has no time-of-year
+  input (`normalised_day_of_year` in the variable lists is never computed), months cached without
+  the position channels (the "nopos" inputs of the recent dual-head runs) do not say where the
+  sounding is in the domain, and untuned trees on latitude, longitude and day of year alone reach
+  11 ppb (`scripts/boundary_split_baselines.py`). Code: `gates/data/scalar_inputs.py`.
+- **`model_parameters`**: as for `train_boundary_model.py`, plus `"residuals": true` (the mesh-node
+  update of every processor block is residual) and `"release_edges": "both"` (edges between the
+  mesh node of the sounding, at the centre of the window, and every other mesh node), as in the
+  dual-head model. `"residuals": true` failed in the first forward pass of the background-only
+  model until 2026-12-01 (it widened the decoder input instead of making the blocks residual).
+- **`epochs.patience`**: training stops when the validation loss has not improved for this many epochs.
+  It watches the loss, not the RMSE of the summed background. With four outputs the validation
+  loss is almost flat after the first epochs (lowest at epoch 1 in one run and 40 in another)
+  while the RMSE of the sum is still falling (lowest at epoch 61), so a short patience stops such
+  a run too early: leave it equal to `epochs.training` for four outputs.
+
+Optional blocks (described in the next two sections): `"optimizer"`, `"lr_schedule"` and
+`"distributed"`. Without them a run uses AdamW at the constant `learning_rate` on one GPU.
+
+Limits: only months cached with `"detrend": true` (the reference is recovered from them, so no CAMS
+file is read); `DefaultInputsScaler` only; whether the footprint files changed since a month was
+cached is not checked.
+
+### Optimizer, learning-rate schedule and batch size
+
+```
+"learning_rate": 1e-3,
+"optimizer": {"name": "muon", "muon_lr": 0.02},
+"lr_schedule": {"name": "cosine", "warmup_epochs": 5},
+"dataloader": {"batch_size": 64, "test_batch_size": 256, "data_on_device": true, "threads": 6}
+```
+
+| key | default | meaning |
+|---|---|---|
+| `learning_rate` | (required) | Learning rate of AdamW. |
+| `optimizer.name` | `"adamw"` | `"adamw"`: `torch.optim.AdamW` on every parameter. `"muon"`: Muon on the hidden weight matrices, AdamW on the rest. |
+| `optimizer.weight_decay`, `optimizer.betas` | `0.01`, `[0.9, 0.999]` | AdamW settings (the defaults of `torch.optim.AdamW`). |
+| `optimizer.muon_lr` | `0.02` | Learning rate of Muon. It is not on the scale of an AdamW learning rate: it is the size of a step (see below). |
+| `optimizer.muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_weight_decay` | `0.95`, `true`, `5`, `0.0` | The other Muon settings (the reference values). |
+| `optimizer.muon_adamw_parameters` | `null` | Regular expressions (whole parameter names) of weight matrices to keep on AdamW. `null` = the list `MUON_ADAMW_PARAMETERS` of `training_boundary_split.py`. |
+| `lr_schedule.name` | `"constant"` | `"constant"`, `"cosine"` or `"linear"`: how every learning rate falls from its value to `final_factor` times it at the last step of `epochs.training`. |
+| `lr_schedule.warmup_epochs` | `0` | Epochs over which the learning rates first rise linearly from 0. |
+| `lr_schedule.final_factor` | `0.0` | See `lr_schedule.name`. |
+
+The code is in [gates/training/optimizers.py](../gates/training/optimizers.py); tests:
+`python -m pytest tests/test_optimizers.py`.
+
+**Muon** ([Jordan et al., 2024](https://github.com/KellerJordan/Muon)) replaces the momentum of a
+weight matrix by an approximately orthogonal matrix with the same singular vectors, so every
+direction of the matrix moves by about `muon_lr` per step, whatever the size of the gradient.
+Two consequences: the weights only settle if the learning rate falls, so use a `lr_schedule` that
+decays; and `muon_lr` cannot be taken from an AdamW run. Muon is meant for hidden weight
+matrices. In the background model it updates the 44 matrices of the encoder, processor and decoder
+MLPs and the two convolutions (as matrices of shape out x (in x 3 x 3)); AdamW keeps the biases, the
+normalisation gains, the two layers that read inputs (`encoder.node_encoder.model.0`,
+`encoder.mesh_edge_encoder.model.0`) and the output layer (`decoder.linear_class`). The names of
+the parameters each optimizer updates are saved in `resolved.optimizer_parameters` of the run's
+settings. The implementation differs from the reference in three documented ways (float32
+instead of bfloat16 in the orthogonalisation, equal-shaped matrices handled in one call,
+parameters without a gradient skipped); see the module docstring.
+
+**Batch size.** A training step of this model takes about 15 ms however small the batch is, so
+the batch size of 5 of `train_boundary_model.py` wastes most of the GPU. Measured on one GH200
+with synthetic inputs of the paper's size (50 x 50 cells, 154 channels, 4 outputs; float32):
+
+| batch size | ms / step | ms / sample | GPU memory |
+|-----------:|----------:|------------:|-----------:|
+| 5    | 14.9  | 2.97 | 0.5 GiB |
+| 16   | 25.0  | 1.56 | 1.4 GiB |
+| 32   | 33.0  | 1.03 | 2.8 GiB |
+| 64   | 60.2  | 0.94 | 5.5 GiB |
+| 128  | 113.9 | 0.89 | 10.9 GiB |
+| 256  | 221.4 | 0.87 | 21.7 GiB |
+| 512  | 437.0 | 0.85 | 43.3 GiB |
+| 1024 | 870.3 | 0.85 | 86.4 GiB |
+
+Batches of 64 or more are about 3.3 times faster per sounding than batches of 5, and nothing is
+gained beyond that: a larger batch only means fewer optimizer steps per epoch. A batch needs about
+85 MiB of GPU memory per sounding, on top of the training inputs if they are held on the GPU
+(`data_on_device`; 1.29 MiB per sounding, 58 GiB for every sounding of 2013-2015). Mixed precision
+(bfloat16 autocast) was measured too and is not faster. A larger batch changes the optimisation:
+the learning rate of 5e-6 of the paper belongs to batches of 5 and is far too small for batches of
+64. Set `test_batch_size` to a few hundred as well (it only affects the speed of the validation).
+
+### Several GPUs
+
+```
+"distributed": {"num_gpus": 4}        # an integer, or "auto" = every GPU of the job
+```
+
+- `dataloader.batch_size` is then the batch size **per GPU**: one optimizer step uses
+  `num_gpus x batch_size` soundings. Every GPU computes the gradient of its own part and the
+  gradients are averaged, which is the step of one GPU on all of them: 4 GPUs with `batch_size`
+  64 take the steps of 1 GPU with `batch_size` 256 (same shuffles, same number of steps), about
+  4 times faster. It is the convention of the dual-head trainers
+  ([HOW_TO_MULTI_GPU.md](HOW_TO_MULTI_GPU.md)); the resolved numbers are saved as
+  `distributed_resolved`.
+- Because of that, compare a multi-GPU run with single-GPU runs of the same **total** batch size,
+  and choose learning rates for the total batch size.
+- The data are read once, straight into shared memory (one copy of the training inputs in host
+  memory; until 2026-12-01 they were read first and then copied there, which needed two). With
+  `data_on_device` every GPU takes its own copy, so each GPU needs the training inputs plus the
+  memory of its batch: with every sounding of 2013-2015 that is 58 GiB + 85 MiB x `batch_size` of
+  the 95 GiB of a GH200, i.e. `batch_size` up to about 256. With `"data_on_device": false` the
+  GPUs take their batches from the shared copy, which costs about 10 ms per batch.
+- The first process is rank 0 and does the validation, the checkpoints, W&B and the logs; the
+  other processes only train, and take rank 0's weights at the start of every epoch. Checkpoints
+  have the single-GPU format.
+- On Isambard-AI ask for the GPUs on the command line, one experiment per job:
+  `PARAM_FILE=... EXPERIMENTS=single sbatch --gpus=4 launch_boundary_split_isambard.sh`.
+
+Checked on 2026-12-01 (four outputs, 4,497 training soundings, three epochs, AdamW):
+
+- with `"deterministic": true` two single-GPU runs gave the same losses to every printed digit, and
+  2 GPUs x 64 gave the losses of 1 GPU x 128 to within 3 in 100,000 (the gradients are added in a
+  different order);
+- without it (the default) the model's GPU kernels are not deterministic: the gradient of one
+  batch differs by about 2 in 10,000 between two evaluations, so two runs of one parameter file
+  drift apart, on one GPU or several. After one epoch their training losses differed by 0.1 %
+  with the paper's settings, and by 9 % in a test with a learning rate close to instability.
+  Deterministic kernels make a training epoch about 2.2 times slower.
+
+`tests/test_boundary_split.py` checks the same on the CPU with two processes.
+
+### Measured speed and the settings that follow from it (2026-12-01)
+
+Seconds of training per epoch on GH200 GPUs (BRAZIL, 50 x 50 window, 138 + 16 channels; the
+validation of 2,173 soundings adds 0.6 s at `test_batch_size` 256, 2 s at 5):
+
+| GPUs x `batch_size` | 14,998 soundings (2013-2015, every 3rd) | 44,965 soundings (2013-2015, all) |
+|---|---:|---:|
+| 1 x 5 (the settings of `train_boundary_model.py`) | 47.5 | not run (about 140 at the same rate) |
+| 1 x 64 | 14.4 | not run |
+| 1 x 256 | 12.9 | not run |
+| 2 x 64 / 2 x 128 | 7.4 | 20.3 |
+| 4 x 64 | 3.6 | 11.1 |
+
+Muon costs no measurable time (10.9 against 11.1 s). What the runs behind the table showed
+(34 runs on every 3rd sounding with one seed each, 10 on all soundings with two seeds; scores are
+the RMSE of the summed background on the test year 2017 for the checkpoint chosen on the
+validation year 2016):
+
+- **Run-to-run spread.** Two runs of one setting (another seed, or the same seed on another
+  number of GPUs) differ by up to 1 ppb (one output, all soundings, AdamW: 6.9 and 7.5 ppb).
+  Smaller differences between two settings mean nothing without more seeds.
+- **Batch size and learning rate.** AdamW at `learning_rate` 3e-4 to 3e-3 with 64 to 256 soundings
+  per step reaches the validation RMSE of the batch-5 runs within 10 to 25 epochs, and the same
+  test RMSE (one output, every 3rd sounding: 7.1 to 7.7 ppb against 7.45 ppb for batch 5 at 5e-5).
+  3e-3 is too high for four outputs (the run collapsed to a constant prediction).
+- **Muon.** At the reference learning rate (0.02) and at 0.05 the network collapses to a constant
+  prediction within a few epochs, and at 0.01 it did so with 64 soundings per step. At 0.002 it
+  trains for one and for four outputs and lowers the training loss faster than AdamW. On all
+  soundings: one output 7.6 and 8.0 ppb with Muon against 6.9 and 7.5 ppb with AdamW; four outputs
+  8.7, 8.9 and 9.3 ppb with Muon (three runs, two seeds) against 9.2 and 10.1 ppb with AdamW. No
+  clear winner at this number of runs; AdamW is the setting of the example parameter files.
+- **The validation year matters more than the optimizer.** In every run the validation RMSE is
+  lowest early and then rises while the training loss keeps falling, and the test year agrees:
+  the checkpoint chosen on the validation year is 0.6 to 2 ppb better than the last epoch (one
+  output, all soundings: 6.9 against 8.4 ppb). Use `_best_total.pt`. It was reached after 14 to
+  22 epochs with one output and 34 to 71 with four (settings of
+  `parameter_boundary_split_brazil_allsoundings.json`), i.e. after 3 to 14 minutes on four GPUs.
+- **All soundings against every 3rd.** One output, AdamW: 6.9 and 7.5 ppb (two seeds) against
+  7.1 to 7.7 ppb for eight runs on every 3rd sounding (one seed): at most a few tenths of a ppb.
+- **Averaging runs.** The mean of the saved test predictions (`prediction_total` of
+  `predictions_test_best_total.nc`) of the four one-output runs on all soundings scores 6.6 ppb
+  (the runs: 6.9 to 8.0, mean 7.5); that of the five four-output runs 7.5 ppb (8.7 to 10.1, mean
+  9.2). Several seeds cost minutes at these speeds.
+- **Whole nodes queue.** A 4-GPU job needs a free node and waited up to 20 minutes on the day;
+  1- and 2-GPU jobs started at once. Several seeds or settings as single-GPU jobs can therefore
+  finish sooner than one run on four GPUs.
+
+`parameter_files/parameter_boundary_split_brazil_allsoundings.json` holds the settings used for
+all soundings (4 GPUs x 64, AdamW at 1e-3, cosine schedule with 5 warm-up epochs, 100 epochs).
+
+### The recent configuration: six met times and the enlarged trunk
+
+`parameter_files/parameter_boundary_split_brazil_recent.json` trains the background-only model in
+the configuration of the recent dual-head experiments (the runs `dual_*_nopos_td24_48_72_*`):
+
+| | the paper's model (`parameter_boundary_split_brazil.json`) | recent configuration |
+|---|---|---|
+| met times | t, t-6 h, t-12 h | t, t-6, t-12, t-24, t-48, t-72 h |
+| input channels | 138 (43 met per time + 9 static, with the position channels) + 16 CAMS | 309 (51 met per time + x, y and topography; no position channels) + 16 CAMS |
+| trunk | MLP width 16 | MLP width 64, residual processor blocks, release edges both ways |
+| parameters in use, one output | 74,369 | 277,105 |
+
+"In use" leaves out two groups that are built but never used: the encoder's all-zero mesh
+placeholder (`encoder.h3_nodes`, mesh nodes x input width: 194,194 and 409,825 values here) and,
+with the conv decoder, its MLP. Both counts are printed at start-up and saved as
+`resolved.n_parameters` (`parameter_counts`). The trunk and the background head have the parameter
+names and shapes of the dual-head checkpoints, so the same network is trained, without the
+footprint head.
+
+**Data.** Months cached with those inputs: `BRAZIL/9df6f8adf9dea64f` (2013-2015 and 2017, every 2nd
+sounding) and `BRAZIL/00d4083650418ff0` (2016, every 10th). They hold exactly every 2nd sounding of
+the cache with the paper's inputs (`1441ad3dfb0fc802` with `"every": 2`; checked on 2026-12-01: same
+times, backgrounds, CAMS values and positions), so models on either set of inputs can be trained
+and scored on the same soundings: 22,490 for training, 2,173 for validation, 11,176 for the test.
+
+**Memory and speed** (one GH200, synthetic batches, 2026-12-01):
+
+| trunk | ms / step at 64 | at 256 | GPU memory per sounding of the batch |
+|---|---:|---:|---:|
+| paper's (width 16) | 60 | 222 | 86 MiB |
+| enlarged (width 64) | 91 | 307 | 147 MiB |
+
+The 309-channel training inputs are 64.7 GiB (the validation inputs another 6.3 GiB) and a batch
+of 128 needs 18.4 GiB with the enlarged trunk: too much together for one GH200 (95 GiB). The
+parameter file therefore keeps the inputs in host memory (`"data_on_device": false`) and trains on
+2 GPUs x 128. Taking a batch from host memory costs little (8 ms for 128 soundings, 19 ms for 256,
+against 163 and 307 ms for the step); measured: 16 s per epoch (87 steps and the validation).
+Jobs with 1 or 2 GPUs started within minutes on Isambard-AI; jobs asking for a whole node (4 GPUs
+x 64 with the inputs on the GPUs fits as well) had not started after 10 minutes on the day. The 138-channel inputs
+(28.9 GiB) fit one GPU with 256 soundings per step: 20 s per epoch with the paper's trunk, 29 s
+with the enlarged one. All of these take the same optimizer steps.
+
+**Experiments** (`parameter_files/experiments_boundary_split_brazil_recent.json`; all on the same
+soundings and with the same optimisation: 256 soundings per step, AdamW at 1e-3, cosine schedule
+with 870 warm-up steps, 17,400 steps = 200 epochs):
+
+| experiment | inputs | trunk | outputs |
+|---|---|---|---|
+| `single`, `four_ratio_sum10`, `four_share` | six met times | enlarged | one; four (`"ratio"`, `sum_weight` 10); four (`"share"`) |
+| `single_scalars`, `four_ratio_sum10_scalars`, `four_share_scalars` | six met times + scalar inputs (position, day of year) | enlarged | as above |
+| `wide_3times_single` | the paper's (three met times, position channels) | enlarged | one |
+| `paper_single`, `paper_four_ratio_sum10`, `paper_four_share` | the paper's | the paper's | as above |
+
+```
+PARAM_FILE=parameter_boundary_split_brazil_recent.json EXPERIMENTS_FILE=experiments_boundary_split_brazil_recent.json \
+    EXPERIMENTS=four_share_scalars sbatch --gpus=2 --time=03:00:00 launch_boundary_split_isambard.sh
+# another seed:                       ... OVERRIDES="seed=28" TAG=seed28 sbatch ...
+# the paper-input experiments on one GPU, with the inputs on it:
+#   ... EXPERIMENTS=paper_single OVERRIDES='distributed={"num_gpus":1} dataloader.batch_size=256 dataloader.data_on_device=true' sbatch --gpus=1 ...
+```
+
+**Results (2026-12-01).** Two seeds per experiment (31 and 28). Scores on the test year 2017
+(11,176 soundings) for the checkpoint chosen on the validation year by the RMSE of the summed
+background (`_best_total.pt`). `scripts/group_boundary_split_runs.py` prints these tables; its
+output for the three checkpoints, the baselines and the checks quoted in this section are kept in
+`/lus/lfs1aip2/projects/public/u6za/Nawid/recent_config_study/` (not in git).
+
+Summed background, RMSE in ppb:
+
+| experiment | validation, mean of the seeds | test, seed 31 / seed 28 | mean | mean of the two predictions | that, minus `paper_single` [95 % interval over days] |
+|---|---:|---:|---:|---:|---|
+| `paper_single` | 6.77 | 7.24 / 7.66 | 7.45 | 6.89 | |
+| `wide_3times_single` | 7.00 | 7.34 / 7.36 | 7.35 | 6.81 | -0.08 [-0.23, +0.08] |
+| `single` | 6.87 | 7.51 / 7.17 | 7.34 | 6.78 | -0.10 [-0.31, +0.11] |
+| `single_scalars` | 6.81 | 6.81 / 6.79 | 6.80 | 6.28 | -0.61 [-0.80, -0.42] |
+| `paper_four_ratio_sum10` | 8.76 | 11.13 / 8.90 | 10.02 | 8.58 | +1.70 [+1.40, +1.99] |
+| `paper_four_share` | 6.58 | 7.37 / 7.32 | 7.35 | 6.89 | +0.01 [-0.12, +0.13] |
+| `four_ratio_sum10` | 8.37 | 9.10 / 8.73 | 8.92 | 7.67 | +0.79 [+0.54, +1.03] |
+| `four_share` | 6.97 | 7.39 / 6.97 | 7.18 | 6.52 | -0.36 [-0.53, -0.19] |
+| `four_ratio_sum10_scalars` | 8.01 | 8.66 / 8.25 | 8.46 | 7.10 | +0.21 [+0.01, +0.43] |
+| `four_share_scalars` | 6.84 | 6.99 / 6.92 | 6.95 | 6.34 | -0.55 [-0.72, -0.37] |
+
+Baselines without meteorology on the same soundings (`scripts/boundary_split_baselines.py`): a
+constant 21.18 ppb, trees on position 15.01, with the day of year 11.01, with the CAMS values 10.83.
+
+Contribution of each boundary, test year, RMSE in ppb (seed 31 / seed 28):
+
+| experiment | north | south | east | west |
+|---|---:|---:|---:|---:|
+| `paper_four_ratio_sum10` | 65.3 / 66.6 | 53.4 / 48.7 | 280.6 / 215.3 | 285.8 / 214.8 |
+| `paper_four_share` | 65.3 / 67.3 | 51.7 / 54.6 | 221.6 / 213.6 | 224.8 / 216.4 |
+| `four_ratio_sum10` | 64.1 / 61.7 | 55.9 / 56.3 | 217.8 / 204.0 | 220.8 / 206.8 |
+| `four_share` | 60.0 / 59.7 | 72.4 / 57.7 | 208.6 / 192.8 | 212.2 / 191.6 |
+| `four_ratio_sum10_scalars` | 60.4 / 64.4 | 58.4 / 59.5 | 204.6 / 194.6 | 204.7 / 196.9 |
+| `four_share_scalars` | 59.4 / 55.7 | 51.0 / 59.2 | 184.0 / 188.6 | 185.8 / 197.5 |
+| trees on position and day of year | 56.0 | 59.2 | 209.3 | 206.8 |
+| standard deviation of the truth | 81.0 | 58.4 | 536.9 | 531.4 |
+
+What the runs show:
+
+- **Four outputs as background x share cost nothing on the sum.** `paper_four_share` 7.35 ppb
+  against `paper_single` 7.45; `four_share` 7.18 against `single` 7.34; `four_share_scalars` 6.95
+  against `single_scalars` 6.80: all within the spread between seeds. Four direct outputs with the
+  loss term on the sum (`"ratio"`, `sum_weight` 10) are 1.6 to 2.6 ppb worse than one output. The
+  share target also gives its per-boundary values and its summed background at one checkpoint.
+  With `"ratio"` they come from different epochs: at the lowest validation loss (`_best.pt`) the
+  east and west errors of `four_ratio_sum10` are 180 to 189 ppb, lower than in the table, but its
+  summed background is at 11.4 / 17.2 ppb.
+- **The recent configuration alone does not change the summed background at the chosen
+  checkpoint**: 7.34 against 7.45 ppb (interval -0.31 to +0.11), and the enlarged trunk on the
+  paper's inputs gives 7.35. What changes is the overfitting: at the last epoch `single` and
+  `wide_3times_single` are at 7.55 and 7.56 ppb and `paper_single` at 8.53, so the enlarged trunk
+  makes the result depend less on the stopping epoch, and the three extra met times add nothing
+  visible to the summed background. A learning rate of 3e-4 instead of 1e-3 does not change this
+  (`single`: 7.18 / 7.35 ppb).
+- **The recent configuration lowers the per-boundary errors.** East and west: 214 to 225 ppb with
+  the paper's model and inputs (`paper_four_share`), 192 to 212 with the recent configuration
+  (`four_share`), 184 to 198 with the scalar inputs as well (`four_share_scalars`), against 207 to
+  209 for the trees. Whether the trunk or the met history does this is not separated (there is no
+  four-output run of the enlarged trunk on the paper's inputs). North and south stay close to
+  the trees (56 and 59 ppb), and the south to a constant (58 ppb).
+- **The scalar inputs probably lower the error of the summed background, by an amount two seeds
+  do not fix.** The four runs with them at a learning rate of 1e-3 score 6.79 to 6.99 ppb on the
+  test year, the four without 6.97 to 7.51. But the validation year shows no difference (6.81
+  against 6.87 ppb for one output), and the two runs of `four_share_scalars` at 3e-4 score 7.59
+  and 7.16. Position and day of year were only added together.
+- **Averaging the predictions of the two seeds lowers the RMSE by 0.5 to 0.7 ppb** in every
+  experiment (`single_scalars`: 6.80 to 6.28 ppb).
+
+Limits. Two seeds per experiment: two seeds of one experiment differ by up to 0.4 ppb for one
+output and the share target and by 2.2 ppb for `paper_four_ratio_sum10`, and the interval in the
+first table covers the sampling of the test days only. The validation year has 2,173 soundings.
+The models are trained on 2013-2015, so the numbers are not comparable with the 6.34 ppb of the
+paper, whose model was trained on 2014-2016 and chosen with the test year in view. For
+comparison, the earlier runs of the paper's model on every sounding of 2013-2015
+(`parameter_boundary_split_brazil_allsoundings.json`, one output, seeds 31 / 28) score 6.87 / 7.45
+ppb on these test soundings, so halving the training soundings cost nothing visible.
+
+### Coarse context grids around the window
+
+The background of a sounding is set where its air crosses the boundaries of the LPDM domain, and
+the 50 x 50 input window rarely reaches them: for the BRAZIL soundings of 2013-2015 the domain
+(357 x 190 cells) has its boundaries a median of 168 (north), 188 (south), 86 (east) and 103
+(west) cells from the sounding, so the window (25 cells each way) reaches a boundary for 3.7 % of
+them. `train_load_data.input_domain` of the dual-head pipeline
+([HOW_TO_PARAMETER_FILE.md](HOW_TO_PARAMETER_FILE.md), `gates/data/input_domain.py`) adds the
+meteorology of a larger window as extra channels on the same 50 x 50 nodes: with
+`{"size": 150, "mode": "native_and_coarse", "coarse_sizes": [100, 150]}` the 100 x 100 window in
+2 x 2 blocks (`ctx100_*`, reaches a boundary for 27 % of the soundings) and the 150 x 150 window in
+3 x 3 blocks (`ctx150_*`, 70 %). Each grid is 307 channels (the 306 met channels and the
+topography); no window leaves the domain of the met archive, so all of it is real meteorology.
+
+The background-only trainer reads such months like any others, and chooses the grids with
+`input_channels.drop`:
+
+```
+"cached_months": {"train": {"dir": "<cache>/BRAZIL/2d679236287e122d", ...}, "val": {"dir": "<cache>/BRAZIL/3b00b2056c3faaf7", ...}, ...},
+"input_channels": {"drop": [{"variable": "ctx150_*"}]}        # keep the 100 x 100 grid only; nothing dropped = both grids
+```
+
+**The months.** `parameter_files/parameter_dual_brazil_f2_nolatlon_td24_48_72_ctx100_150_cache.json`
+is a dual-model parameter file used for the cache build only: the recent inputs with both grids
+(923 channels), 2013 + 2014 + 2015 + 2017 at every 2nd sounding and 2016 at every 10th, i.e. the
+soundings of the recent configuration. Built on 2026-12-01 under
+`/projects/public/u6za/Nawid/gates_data_cache` (309 GB):
+
+```
+REPO=/projects/u6za/public/Nawid/GATES_LPDM_emulator SIF=/projects/u6za/data/env/gates_env_v2.sif \
+    PARAM_FILE=parameter_dual_brazil_f2_nolatlon_td24_48_72_ctx100_150_cache.json \
+    sbatch --account=brics.u6za --mem=400G --array=0-7 launch_prepare_data_cache.sh
+```
+
+The build needs about 0.19 GB of host memory per sounding of a month on the 150 x 150 window
+(243 GB for the 1,233 soundings of August 2017): with `--mem=220G` five of eight tasks were killed.
+Checked against the months the recent runs read (`9df6f8adf9dea64f`, `00d4083650418ff0`): same
+soundings, backgrounds, CAMS values and positions, and the 309 native channels are identical bit
+for bit, except the topography, which differs by up to 0.0005 m (the rounding described in
+`gates/data/input_domain.py`). The 2016 months are bit-identical to those b5bn built with the same
+settings (`0814811fb63d7c5b`).
+
+**Memory.** One grid: 616 channels, 129 GiB of training inputs, 2 GPUs x 128 with the inputs in
+host memory (17 s per epoch). Both grids: 923 channels, 193 GiB, more than the host memory that
+comes with 2 GPUs (225 GiB with the validation inputs and the scaler fit), so 4 GPUs x 64
+(`OVERRIDES='distributed={"num_gpus":4} dataloader.batch_size=64'`, `sbatch --gpus=4`; 10 s per
+epoch). Experiments: `single_scalars_ctx100`, `..._ctx150`, `..._ctx100_150` and the same with
+`four_share_scalars` in `experiments_boundary_split_brazil_recent.json`.
+
+**Results (2026-12-02).** The recent configuration with the scalar inputs, with and without the
+grids; three seeds each (31, 28, 42: the two baselines got a third seed for this). Test year
+2017 (11,176 soundings), checkpoint chosen on the validation year (`_best_total.pt`), RMSE of the
+summed background in ppb. Evidence: `/lus/lfs1aip2/projects/public/u6za/Nawid/recent_config_study/coarse_grids/`.
+
+| experiment | validation, mean of the seeds | test, seeds 31 / 28 / 42 | mean | mean of the three predictions |
+|---|---:|---:|---:|---:|
+| `single_scalars` | 6.77 | 6.81 / 6.79 / 7.26 | 6.95 | 6.24 |
+| `single_scalars_ctx100` | 6.67 | 7.59 / 7.30 / 6.91 | 7.26 | 6.67 |
+| `single_scalars_ctx150` | 6.53 | 6.97 / 6.98 / 6.82 | 6.92 | 6.25 |
+| `single_scalars_ctx100_150` | 6.42 | 7.23 / 7.10 / 6.67 | 7.00 | 6.44 |
+| `four_share_scalars` | 6.95 | 6.99 / 6.92 / 7.65 | 7.19 | 6.39 |
+| `four_share_scalars_ctx100` | 6.75 | 7.13 / 7.10 / 6.81 | 7.01 | 6.35 |
+| `four_share_scalars_ctx150` | 6.45 | 6.53 / 6.49 / 7.28 | 6.77 | 6.01 |
+| `four_share_scalars_ctx100_150` | 6.47 | 6.92 / 6.85 / 6.98 | 6.92 | 6.22 |
+
+The same errors as bias and spread (standard deviation of the error), at the LAST epoch, where no
+checkpoint is chosen; means over the seeds, ppb:
+
+| experiment | validation bias | validation spread | test bias | test spread | test RMSE |
+|---|---:|---:|---:|---:|---:|
+| `single_scalars` | -3.32 | 6.73 | -2.60 | 7.13 | 7.58 |
+| `single_scalars_ctx100` | -3.37 | 6.42 | -3.53 | 6.74 | 7.63 |
+| `single_scalars_ctx150` | -3.19 | 6.39 | -3.59 | 6.59 | 7.51 |
+| `single_scalars_ctx100_150` | -3.10 | 6.12 | -3.58 | 6.55 | 7.46 |
+| `four_share_scalars` | -3.38 | 6.97 | -2.23 | 7.08 | 7.43 |
+| `four_share_scalars_ctx100` | -3.37 | 6.62 | -3.27 | 6.77 | 7.52 |
+| `four_share_scalars_ctx150` | -3.11 | 6.50 | -3.92 | 6.77 | 7.82 |
+| `four_share_scalars_ctx100_150` | -3.36 | 6.27 | -3.54 | 6.58 | 7.49 |
+
+What the runs show:
+
+- **The grids lower the spread of the errors in both held-out years.** Over all runs (6 without
+  the grids, 18 with) the spread at the last epoch falls from 6.85 to 6.39 ppb on 2016 (difference
+  -0.47 with a standard error of 0.09) and from 7.10 to 6.67 ppb on 2017 (-0.43 +- 0.12); at the
+  chosen checkpoint by -0.27 +- 0.08 and -0.29 +- 0.15. More context gives less spread: both
+  grids < the 150 x 150 grid < the 100 x 100 grid, for both heads.
+- **In 2017 they also make the bias about 1 ppb more negative**, which cancels the gain: -2.41 ppb
+  without and -3.57 ppb with the grids at the last epoch (-1.16 +- 0.17), -0.92 and -1.81 at the
+  chosen checkpoint (-0.88 +- 0.27). On 2016 the bias does not change (-3.3 ppb either way at
+  the last epoch). So the validation RMSE improves by 0.1 to 0.5 ppb and the test RMSE does not:
+  the mean over the six runs of a kind is 7.07 ppb without the grids and 7.14 (100), 6.85 (150)
+  and 6.96 (both) with them, and the seeds of one experiment have a standard deviation of 0.1 to
+  0.45 ppb.
+- **Every model is biased low in the held-out years, and more so the longer it trains** (2017:
+  -0.9 ppb at the chosen checkpoint, -2.4 at the last epoch, without the grids). By season of 2017
+  the bias is positive in January-March (+2 ppb) and negative from April to December (-1 to -5).
+  At the last epoch the grids shift all four seasons down by 1 to 2 ppb, which helps
+  January-March (bias +2.4 ppb without, +0.3 to +1.0 with them, one output) and hurts the rest.
+- The meteorological inputs do not drift: the yearly mean of a channel differs from the mean of
+  the training years by 0.05 to 0.06 standard deviations on average in 2017 (0.02 to 0.04 for a
+  training year), and the context channels drift less than the native ones. The extra bias is
+  not explained.
+- **Per boundary the grids change little**: east and west 185 to 217 ppb with one grid and 177 to
+  191 with both, against 184 to 200 without (chosen checkpoint, share head).
+
+Limits: three seeds; the seeds of one experiment differ by up to 0.8 ppb on the test year; the
+checkpoint is chosen on 2,173 validation soundings. Not run: the grids without the scalar inputs.
+
+### Launching
+
+```
+python train_boundary_split_model.py parameter_boundary_split_brazil.json \
+    --experiments experiments_boundary_split_brazil.json --experiment four_ratio
+python train_boundary_split_model.py parameter_boundary_split_brazil.json --override learning_rate=5e-5
+python train_boundary_split_model.py --evaluate /path/to/model_runs/<run>      # score a finished run again
+```
+
+On Isambard-AI (project u6za): `EXPERIMENT=four_ratio sbatch launch_boundary_split_isambard.sh`.
+
+### What a run saves
+
+In `<save_models_dir>/<model_name>_<timestamp>/`:
+
+| file | content |
+|---|---|
+| `<run>_best.pt` | lowest validation loss (bare state dict) |
+| `<run>_best_total.pt` | lowest validation RMSE of the summed background |
+| `<run>_final.pt`, `<run>_<epoch>.pt` | last epoch; full checkpoints (model and optimizer state) every `epochs.model_save` epochs |
+| `training_outputs/` | settings (with the cache configurations, the channel list, the auxiliary values, the parameter counts and the resolved optimizer, schedule and GPU settings), grid, input scaler, normalisation values (targets, auxiliary CAMS values, scalar inputs), `history_<run>.json` (losses, validation scores, learning rates, optimizer steps and seconds per epoch) |
+| `evaluation/scores_<run>.json` | bias, RMSE, error SD, MAE and R2 in ppb, by season, for each output and the sum, on the validation and test splits, for the three checkpoints |
+| `evaluation/predictions_<split>_<checkpoint>.nc` | truth and prediction of every output [mol/mol], the reference and the sounding positions |
+
+The scores are produced by `evaluate_run`, which rebuilds the model from the saved files only.
+Tests: `python -m pytest tests/test_boundary_split.py tests/test_optimizers.py`.
+
+`scripts/summarise_boundary_split_runs.py RUN_DIR ...` prints one line per run (set-up, seconds per
+epoch, validation and test RMSE of the summed background), also for runs that are still training;
+`scripts/compare_boundary_split_runs.py` compares a few finished runs in depth;
+`scripts/group_boundary_split_runs.py` groups runs that differ only in the seed (each seed, their
+mean, and the mean of their predictions, with a bootstrap interval against a reference experiment).
+`scripts/boundary_split_baselines.py <parameter file>` scores baselines that use no meteorology on
+the same splits (the training mean, and untuned gradient-boosted trees on position, then with the
+day of year, then with the CAMS inputs as well), for the background and for each boundary: read a
+model's scores against them, since position and season alone explain much of both. W&B receives the
+same numbers per epoch (`val/total_rmse_ppb`, `train/lr_*`, `time/epoch_seconds`, ...); uploading
+runs that were recorded offline is described in [HOW_TO_WandB.md](HOW_TO_WandB.md).

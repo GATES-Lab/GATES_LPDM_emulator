@@ -145,8 +145,10 @@ needs host memory for a second copy of the batched training data.
 ## 5. Limitations
 
 - Single node only (≤ 4 GPUs on Isambard-AI).
-- Only the dual-head trainers; `launch_train.sh` / the footprint-only and boundary-only
-  trainers are unchanged.
+- The dual-head trainers, and the background-only trainer with a validation year
+  (`train_boundary_split_model.py`), which has its own, simpler loop on the same process-group
+  code: see "Several GPUs" in [HOW_TO_BOUNDARIES.md](HOW_TO_BOUNDARIES.md). `launch_train.sh`,
+  the footprint-only trainers and `train_boundary_model.py` are unchanged.
 - `dual_analysis` trunk-gradient diagnostics are measured on rank 0's batches only.
 - `deterministic: true` gives the same guarantees as before (deterministic kernels, not
   bit-exact across processes/nodes); multi-GPU adds NCCL reductions to that.
