@@ -216,9 +216,14 @@ class GraphSatelliteBackgroundPredictor(torch.nn.Module): #, PyTorchModelHubMixi
             hidden_layers_processor_edge: Number of hidden layers in the edge processors
             hidden_dim_decoder:Number of hidden dimensions in the decoder
             hidden_layers_decoder: Number of layers in the decoder
+            residuals: If True the mesh-node update of every processor block is residual
+                (``SatelliteProcessor``), as in ``GraphSatelliteDualForecaster``
             norm_type: Type of norm for the MLPs
                 one of 'LayerNorm', 'GraphNorm', 'InstanceNorm', 'BatchNorm', 'MessageNorm', or None
             use_checkpointing: Use gradient checkpointing to reduce model memory
+            release_edges: False, True / "out" (release node -> every mesh node) or "both"
+                (additionally every mesh node -> release node); the release point is the centre of
+                the window (``release_coords="default"``)
 
             decoder_type: Type of decoder to use. Either "conv" for a decoder with a conv block and linear layer to produce num_classes outputs, or "dense" for a decoder with just a linear dense layer to produce num_classes outputs.
         """
@@ -261,15 +266,15 @@ class GraphSatelliteBackgroundPredictor(torch.nn.Module): #, PyTorchModelHubMixi
             hidden_layers_processor_node=hidden_layers_processor_node,
             hidden_dim_processor_node=hidden_dim_processor_node,
             hidden_layers_processor_edge=hidden_layers_processor_edge,
-            mlp_norm_type=norm_type, dropout=dropout, scatter=scatter, disaggregated=disaggregated, attention=attention, attention_mask=self.encoder.attention_mask
+            mlp_norm_type=norm_type, dropout=dropout, scatter=scatter, disaggregated=disaggregated, attention=attention, attention_mask=self.encoder.attention_mask,
+            residuals=residuals,
         )
 
-        if residuals:
-            node_dim=node_dim + feature_dim + aux_dim
-            #print("here", node_dim)
-            # if residuals, attach the original inputs for that latlon node to the inputs of the mesh nodes
-        else:
-            node_dim=node_dim
+        # ``residuals`` selects the residual mesh-node update inside every processor block, as in
+        # GraphSatelliteDualForecaster. The decoder always reads the node_dim-wide processor state:
+        # this class used to widen the decoder input by feature_dim + aux_dim instead, which no
+        # decoder matched with a concatenation, so residuals=True failed in the first forward pass
+        # and the processor blocks were not residual (fixed 2026-12-01; residuals=False is unchanged).
 
         if decoder_type=="conv":
             self.decoder = SatelliteDecoderConvPredictor(
