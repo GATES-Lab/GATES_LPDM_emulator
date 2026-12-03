@@ -139,6 +139,28 @@ If you are submitting jobs via SLURM or similar, W&B will still work as long as 
   export WANDB_MODE=disabled
   ```
 
+### Isambard-AI: online when credentials exist, offline otherwise
+
+The Isambard launchers (`launch_boundary_split_isambard.sh`, `launch_dual_zarr_isambard.sh`) choose
+the mode themselves when `WANDB_MODE` is not set: **online** if `~/.netrc` holds W&B credentials
+and `api.wandb.ai` answers from the compute node, otherwise **offline**, with a `*** FLAG` line in
+the job log. Credentials belong to the unix account, so each project account (e.g.
+`<user>.u6za`) needs its own login, once:
+
+```bash
+apptainer exec /projects/u6za/data/env/gates_env_v2.sif wandb login   # paste the key of https://wandb.ai/authorize
+```
+
+Offline runs are kept under `<repo>/wandb/wandb/offline-run-*`. Upload them from a login node with
+
+```bash
+scripts/sync_offline_wandb.sh            # every offline run not uploaded yet (skips runs still being written)
+scripts/sync_offline_wandb.sh wandb/wandb/offline-run-20261201_121913-dowf79x0   # or named runs
+```
+
+An uploaded run keeps its name, configuration, per-epoch history and system metrics, and goes to
+the project and entity of its parameter file.
+
 ### GPU system metrics inside the Apptainer container
 
 W&B reads GPU utilisation, memory, power and temperature through NVML in a helper process
