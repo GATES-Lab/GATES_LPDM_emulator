@@ -24,7 +24,10 @@
 # windows (~65 MiB per footprint: ~160 GiB for a month of 2,300 footprints at freq 1), hence the
 # whole node's memory (the nodes report 418 GiB: 400G is the largest request that is accepted, 2026-10-05). No GPU is needed.
 
-REPO=/projects/b5bn/public/Nawid/GATES_LPDM_emulator
+# Another project: pass REPO and SIF and the account on the command line, e.g.
+#     REPO=/projects/u6za/public/Nawid/GATES_LPDM_emulator SIF=/projects/u6za/data/env/gates_env_v2.sif \
+#         PARAM_FILE=my_params.json sbatch --account=brics.u6za launch_prepare_data_cache.sh
+REPO="${REPO:-/projects/b5bn/public/Nawid/GATES_LPDM_emulator}"
 SIF="${SIF:-/projects/b5bn/data/env/gates_env_v3.sif}"
 PARAM_FILE="${PARAM_FILE:?set PARAM_FILE=<parameter file name>}"
 SPLIT="${SPLIT:-both}"
