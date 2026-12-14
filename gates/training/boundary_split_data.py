@@ -14,6 +14,16 @@ variables and levels, lags, background settings, data directories). ``every`` ke
 cached sounding of each month, starting at ``offset``, as the loader's ``freq`` does; ``months``
 defaults to all twelve. The three splits must share the loading configuration apart from ``freq``.
 
+A split may be spread over several cache directories that differ only in WHICH soundings of a
+month they hold::
+
+    "train": {"dir": "<cache>/BRAZIL/<key of freq 2>", "extra_dirs": ["<cache>/BRAZIL/<key of freq 2, freq_offset 1>"],
+              "years": ["2013", "2014", "2015"]}
+
+The same ``years``, ``months``, ``every`` and ``offset`` are read from every directory and the
+soundings are merged in time order (:func:`load_split`): the two halves of a ``freq`` 2 build
+together are every sounding. A sounding that is in two of the directories is an error.
+
 Why the directories are named instead of derived from the settings (as the dual trainers do): the
 cache key hashes the data directories of ``config.yml``, so a cache built by another project
 account is only found under that account's paths. Naming the directory reads exactly the months
@@ -46,7 +56,7 @@ from .training_background import check_unique_times, format_aux_data
 
 GIB = 2 ** 30
 SPLITS = ("train", "val", "test")
-_SPEC_KEYS = {"dir", "years", "months", "every", "offset"}
+_SPEC_KEYS = {"dir", "extra_dirs", "years", "months", "every", "offset"}
 _ALL_MONTHS = [f"{m:02d}" for m in range(1, 13)]
 # entries of a cache's "load_data" that only decide WHICH soundings of a month are loaded
 _SAMPLING_KEYS = ("freq", "freq_offset", "sampling_mode")
@@ -61,8 +71,10 @@ class BoundarySplit:
     Attributes:
         name (str): "train", "val" or "test".
         spec (dict): Its entry of ``cached_months``.
-        config (dict): Loading configuration of its cache directory (``config.json``).
-        months (list): ``[[year, month, samples used, samples cached], ...]``.
+        config (dict): Loading configuration of its cache directory (``config.json``); that of
+            ``dir`` if the split has ``extra_dirs``.
+        months (list): ``[[year, month, samples used, samples cached], ...]``, summed over the
+            cache directories of the split.
         times (np.ndarray): Sounding times, shape (n,), sorted and unique.
         contributions (np.ndarray): Contribution of each boundary to the background [mol/mol],
             shape (n, 4), in the order of ``gates.data.boundary_targets.BOUNDARIES``.
@@ -121,6 +133,13 @@ def split_specs(parameters):
         spec["every"], spec["offset"] = int(spec.get("every", 1)), int(spec.get("offset", 0))
         if spec["every"] < 1 or not 0 <= spec["offset"] < spec["every"]:
             raise ValueError(f"cached_months.{name}: need every >= 1 and 0 <= offset < every")
+        extra = spec.get("extra_dirs", None) or []
+        if isinstance(extra, (str, Path)) or not all(isinstance(d, (str, Path)) for d in extra):
+            raise ValueError(f"cached_months.{name}.extra_dirs: a list of cache directories, got {extra!r}")
+        spec["extra_dirs"] = [str(d) for d in extra]
+        directories = [str(spec["dir"])] + spec["extra_dirs"]
+        if len({str(Path(d)) for d in directories}) < len(directories):
+            raise ValueError(f"cached_months.{name}: a cache directory is named twice in dir / extra_dirs")
         out[name] = spec
     train_years, val_years, test_years = (set(out[s]["years"]) for s in SPLITS)
     for a, b, years in (("train", "val", train_years & val_years), ("train", "test", train_years & test_years),
@@ -179,9 +198,10 @@ def kept_channels(variable_names, rules):
 # Reading cached months
 # ---------------------------------------------------------------
 
-def open_split_cache(spec):
-    """The month cache of a split's directory and its loading configuration."""
-    directory = Path(spec["dir"])
+def open_split_cache(spec, directory=None):
+    """The month cache of a split's directory (``spec["dir"]``, or ``directory``) and its loading
+    configuration."""
+    directory = Path(spec["dir"] if directory is None else directory)
     config_path = directory / "config.json"
     if not config_path.exists():
         raise FileNotFoundError(f"{directory} is not a month-cache directory (no config.json); "
@@ -192,6 +212,36 @@ def open_split_cache(spec):
         raise ValueError(f"{config_path} does not belong to its directory: it describes "
                          f"{cache.region}/{cache.key} (edited config.json, or a moved directory)")
     return cache, config
+
+
+def open_split_caches(spec):
+    """``[(cache, config), ...]`` of every cache directory of a split: ``dir``, then ``extra_dirs``.
+
+    Raises:
+        ValueError: If an extra directory was loaded differently from ``dir`` (anything but which
+            soundings of a month it holds), or holds the same soundings (same ``freq`` and
+            ``freq_offset``).
+    """
+    caches = [open_split_cache(spec)] + [open_split_cache(spec, d) for d in spec.get("extra_dirs", None) or []]
+    first, sampling = comparable_config(caches[0][1]), [sampling_of(config) for _, config in caches]
+    for (cache, config), own in zip(caches[1:], sampling[1:]):
+        if config.get("region") != caches[0][1].get("region"):
+            raise ValueError(f"{cache.dir}: region {config.get('region')}, but {caches[0][0].dir} holds {caches[0][1].get('region')}")
+        other = comparable_config(config)
+        different = [k for k in first if first[k] != other[k]]
+        if different:
+            raise ValueError(f"{cache.dir} was loaded differently from {caches[0][0].dir} (entries {different} of "
+                             "their config.json): extra_dirs may only differ in which soundings of a month they hold")
+    if len(set(sampling)) < len(sampling):
+        raise ValueError(f"cache directories of one split hold the same soundings (freq, freq_offset, sampling_mode = "
+                         f"{sampling}): {[str(cache.dir) for cache, _ in caches]}")
+    return caches
+
+
+def sampling_of(config):
+    """``(freq, freq_offset, sampling_mode)`` of a loading configuration, with the loader's defaults."""
+    load = config.get("load_data", {})
+    return int(load.get("freq", 1)), int(load.get("freq_offset", 0)), str(load.get("sampling_mode", "regular"))
 
 
 def comparable_config(config):
@@ -242,10 +292,12 @@ def load_split(name, spec, background_params, rules=(), read_inputs=True, thread
         shared (bool): Allocate the inputs in shared memory (:func:`new_shared_array`).
 
     Returns:
-        BoundarySplit: With the raw (unscaled) inputs.
+        BoundarySplit: With the raw (unscaled) inputs, in time order. With ``extra_dirs`` the
+        soundings of the directories are interleaved by their times.
     """
     start = time.perf_counter()
-    cache, config = open_split_cache(spec)
+    caches = open_split_caches(spec)
+    cache, config = caches[0]
     cached_bg = config.get("background", {})
     if not cached_bg.get("detrend", False):
         raise NotImplementedError(f"{cache.dir} was cached with detrend=false: this trainer recovers the "
@@ -256,14 +308,18 @@ def load_split(name, spec, background_params, rules=(), read_inputs=True, thread
         raise ValueError(f"{cache.dir} holds the auxiliary CAMS levels {cached_bg.get('aux_indeces')}, "
                          f"the parameter file asks for {background_params['auxilary_bc_levels']}")
     months = [(year, month) for year in spec["years"] for month in spec["months"]]
-    missing = [f"{y}-{m}" for y, m in months if cache.read_meta(y, m) is None]
-    if missing:
-        raise FileNotFoundError(f"cached_months.{name}: {len(missing)} month(s) are not in {cache.dir}: {missing}. "
-                                "Build them with prepare_dual_data_cache.py or leave them out with 'months'.")
+    for part_cache, _ in caches:
+        missing = [f"{y}-{m}" for y, m in months if part_cache.read_meta(y, m) is None]
+        if missing:
+            raise FileNotFoundError(f"cached_months.{name}: {len(missing)} month(s) are not in {part_cache.dir}: {missing}. "
+                                    "Build them with prepare_dual_data_cache.py or leave them out with 'months'.")
     rows = slice(spec["offset"], None, spec["every"])
+    # one part = one month of one cache directory; month after month, so that the parts are
+    # close to time order before the soundings of the directories are interleaved
+    parts = [(part_cache, year, month) for year, month in months for part_cache, _ in caches]
 
-    def read_small(year_month):
-        year, month = year_month
+    def read_small(part):
+        cache, year, month = part
         small = cache.read_small(year, month)
         times = np.asarray(small["fp_time"])
         background, fp = small["background"], small["fp_xr"]
@@ -287,13 +343,14 @@ def load_split(name, spec, background_params, rules=(), read_inputs=True, thread
                 "grid_fp": grid_fp, "header": small["inputs_header"]}
 
     with ThreadPoolExecutor(max(1, threads)) as pool:
-        small = list(pool.map(read_small, months))
+        small = list(pool.map(read_small, parts))
 
     header = small[0]["header"]
     all_names = [tuple(v) for v in header.variable_name.values]
-    for (year, month), part in zip(months, small):
+    for (part_cache, year, month), part in zip(parts, small):
         if [tuple(v) for v in part["header"].variable_name.values] != all_names or part["header"].shape[1:3] != header.shape[1:3]:
-            raise ValueError(f"{cache.region} {year}-{month}: input channels or window differ from the first month")
+            raise ValueError(f"{part_cache.dir.name} {cache.region} {year}-{month}: input channels or window differ "
+                             "from the first month")
     keep = kept_channels(all_names, list(rules))
     if len(keep) < len(all_names):
         header = header.isel(variable_name=keep)
@@ -303,7 +360,25 @@ def load_split(name, spec, background_params, rules=(), read_inputs=True, thread
     stops = np.cumsum(counts)
     starts = stops - counts
     times = np.concatenate([part["times"] for part in small])
-    check_unique_times(times, [cache.region])
+    # several directories: ``order`` puts the soundings as read (part after part) into time order,
+    # ``position`` is the row of each of them in the merged split
+    order, position = None, None
+    if len(caches) > 1:
+        order = np.argsort(times, kind="stable")
+        position = np.empty(len(order), dtype=np.int64)
+        position[order] = np.arange(len(order))
+        times = times[order]
+    try:
+        check_unique_times(times, [cache.region])
+    except ValueError as e:
+        if len(caches) > 1:
+            raise ValueError(f"cached_months.{name}: {e} The directories of the split overlap: "
+                             f"{[str(c.dir) for c, _ in caches]}") from e
+        raise
+
+    def in_time_order(key):
+        values = np.concatenate([part[key] for part in small])
+        return values if order is None else values[order]
 
     inputs, inputs_tensor = None, None
     if read_inputs:
@@ -314,10 +389,10 @@ def load_split(name, spec, background_params, rules=(), read_inputs=True, thread
             inputs = np.empty(shape, dtype=np.float32)
 
         def fill(i):
-            year, month = months[i]
-            array = cache.read_inputs_array(year, month, mmap_mode="r")
+            part_cache, year, month = parts[i]
+            array = part_cache.read_inputs_array(year, month, mmap_mode="r")
             if array.dtype != np.float32 or array.shape != (small[i]["n_cached"], n_lat, n_lon, len(all_names)):
-                raise ValueError(f"{cache.region} {year}-{month}: inputs are {array.dtype} {array.shape}")
+                raise ValueError(f"{part_cache.dir.name} {cache.region} {year}-{month}: inputs are {array.dtype} {array.shape}")
             selected = array[rows]          # still a view of the memory map: nothing is read yet
             # a few hundred soundings at a time: reading a whole month of every sounding and then
             # selecting its channels would hold two extra copies of the month per thread
@@ -325,29 +400,34 @@ def load_split(name, spec, background_params, rules=(), read_inputs=True, thread
                 block = np.asarray(selected[a:a + _READ_CHUNK])
                 if len(keep) < len(all_names):
                     block = block[..., keep]
-                inputs[starts[i] + a:starts[i] + a + len(block)] = block.reshape(len(block), n_lat * n_lon, n_var)
+                read = slice(starts[i] + a, starts[i] + a + len(block))
+                inputs[read if position is None else position[read]] = block.reshape(len(block), n_lat * n_lon, n_var)
 
         with ThreadPoolExecutor(max(1, threads)) as pool:
-            for _ in pool.map(fill, range(len(months))):   # iterating re-raises a worker's exception
+            for _ in pool.map(fill, range(len(parts))):   # iterating re-raises a worker's exception
                 pass
 
+    grid_fp = xr.concat([part["grid_fp"] for part in small], dim="time")
+    n_dirs = len(caches)   # the parts of a month are consecutive: one per directory
     split = BoundarySplit(
         name=name, spec=spec, config=config,
-        months=[[y, m, int(c), int(part["n_cached"])] for (y, m), c, part in zip(months, counts, small)],
+        months=[[y, m, int(sum(counts[k * n_dirs:(k + 1) * n_dirs])),
+                 int(sum(part["n_cached"] for part in small[k * n_dirs:(k + 1) * n_dirs]))] for k, (y, m) in enumerate(months)],
         times=times,
-        contributions=np.concatenate([part["contributions"] for part in small]),
-        reference=np.concatenate([part["reference"] for part in small]),
-        aux=np.concatenate([part["aux"] for part in small]) if use_aux else None,
+        contributions=in_time_order("contributions"),
+        reference=in_time_order("reference"),
+        aux=in_time_order("aux") if use_aux else None,
         aux_labels=small[0]["aux_labels"],
-        release_lat=np.concatenate([part["release_lat"] for part in small]),
-        release_lon=np.concatenate([part["release_lon"] for part in small]),
+        release_lat=in_time_order("release_lat"),
+        release_lon=in_time_order("release_lon"),
         header=header,
-        grid_fp=xr.concat([part["grid_fp"] for part in small], dim="time"),
+        grid_fp=grid_fp if order is None else grid_fp.isel(time=order),
         inputs=inputs, inputs_tensor=inputs_tensor,
     )
     if verbose:
         size = "" if inputs is None else f", inputs {inputs.shape} = {inputs.nbytes / GIB:.1f} GiB"
-        print(f"{name}: {len(split)} soundings from {len(months)} cached months of {cache.region} "
+        directories = "" if n_dirs == 1 else f" in {n_dirs} cache directories"
+        print(f"{name}: {len(split)} soundings from {len(months)} cached months of {cache.region}{directories} "
               f"({spec['years'][0]}-{spec['years'][-1]}, every {spec['every']}){size}, "
               f"read in {time.perf_counter() - start:.0f} s")
     return split

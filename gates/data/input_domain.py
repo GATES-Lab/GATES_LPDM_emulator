@@ -76,6 +76,11 @@ import pandas as pd
 import xarray as xr
 
 MODES = ("full", "coarse", "native_and_coarse")
+# Names shared with the whole-domain / fixed-grid code (gates/data/whole_domain.py, gates/data/fixed_grid.py).
+# The input_domain modes "domain" / "native_and_domain" themselves are not part of this checkout: months
+# cached with them elsewhere can be read by directory (How_Tos/HOW_TO_BOUNDARIES.md).
+DOMAIN_PREFIX = "dom_"                           # whole-domain met / topography channels
+RELEASE_VARIABLES = ("release_marker", "release_dx", "release_dy", "release_distance")   # no prefix
 COARSE_PREFIX = "ctx_"
 # channels that carry no extra information when block-averaged (window coordinates, time of year)
 COARSE_SKIP_VARIABLES = ("x_coords", "y_coords", "lat_coords", "lon_coords", "sin_lat_coords", "sin_lon_coords",
@@ -376,3 +381,28 @@ def require_resolved(parameters):
             and (parameters.get("input_domain_resolved", None) or {}).get("mode") != "full":
         raise ValueError("train_load_data.input_domain mode 'full' is set but this trainer does not score the "
                          "footprint window (train_dual_headlr_model and predict_dual_model do)")
+
+
+def check_domain(domain, inputs, settings):
+    """The whole-domain channels of a month (``gates/data/whole_domain.py``), checked against the
+    window inputs they go with; returns their labels."""
+    n_bins, prefix = int(settings["bins"]), settings.get("prefix", DOMAIN_PREFIX)
+    if tuple(domain.dims) != _INPUT_DIMS:
+        raise ValueError(f"whole-domain channels must have dims {_INPUT_DIMS}, got {domain.dims}")
+    if (domain.sizes["lat"], domain.sizes["lon"]) != (n_bins, n_bins):
+        raise ValueError(f"whole-domain channels are on a {domain.sizes['lat']} x {domain.sizes['lon']} grid, "
+                         f"expected {n_bins} x {n_bins}")
+    if not np.array_equal(domain.fp_time.values, inputs.fp_time.values):
+        raise ValueError("whole-domain channels do not have the footprint times of the window inputs")
+    if domain.dtype != np.float32:
+        raise ValueError(f"whole-domain channels must be float32, got {domain.dtype}")
+    names = [tuple(n) for n in domain.variable_name.values]
+    bad = [n for n in names if not (n[0].startswith(prefix) or n[0] in RELEASE_VARIABLES)]
+    if bad:
+        raise ValueError(f"whole-domain channels with unexpected names: {bad[:5]}")
+    return names
+
+
+def strip_prefix(names, prefix=DOMAIN_PREFIX):
+    """The channel labels without the domain prefix (release channels unchanged)."""
+    return [(n[0][len(prefix):] if n[0].startswith(prefix) else n[0], n[1], n[2]) for n in names]

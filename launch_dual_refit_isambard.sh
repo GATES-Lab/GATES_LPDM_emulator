@@ -32,7 +32,10 @@
 # batch_size is PER GPU, so the effective batch is batch_size x num_gpus — see
 # How_Tos/HOW_TO_MULTI_GPU.md before comparing against single-GPU runs.
 
-REPO=/projects/b5bn/public/Nawid/GATES_LPDM_emulator
+# Another project: pass REPO and SIF and the account on the command line, e.g.
+#     REPO=/projects/u6za/public/Nawid/GATES_LPDM_emulator SIF=/projects/u6za/data/env/gates_env_v2.sif \
+#         PARAM_FILE=... EXPERIMENTS_FILE=... sbatch --account=brics.u6za --gres=gpu:4 launch_dual_refit_isambard.sh
+REPO="${REPO:-/projects/b5bn/public/Nawid/GATES_LPDM_emulator}"
 SIF="${SIF:-/projects/b5bn/data/env/gates_env_v3.sif}"
 PARAM_FILE="${PARAM_FILE:-parameter_dual_refit_isambard.json}"
 EXPERIMENTS_FILE="${EXPERIMENTS_FILE:-experiments_dual_bg_refit.json}"

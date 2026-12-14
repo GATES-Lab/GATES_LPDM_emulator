@@ -90,6 +90,65 @@ def ensure_usable_tmpdir(verbose=True):
     return usable
 
 
+WANDB_LOCAL_MODES = ("offline", "disabled", "dryrun")
+_wandb_fallback = {}      # once a run could not be started as configured: {"reason": ..., "entity_ok": bool}
+
+
+def init_wandb_run(parameters, **init_kwargs):
+    """``wandb.init`` for a training job: online when it can be, and never the reason a job dies.
+
+    The mode is ``"wandb": {"mode": ...}`` of the parameter file when that key is set (then it is
+    passed on as it is and nothing is caught). Without the key W&B follows ``WANDB_MODE``, which the
+    Isambard launchers set to ``online`` when the account has credentials and ``api.wandb.ai``
+    answers. Credentials and a route are not enough, though: the key must also be allowed to write
+    to the run's entity / project (a key without access to the team gets "the provided API key
+    cannot access this resource", HTTP 403). So, in this order:
+
+    1. the run is started online in the entity of the parameter file;
+    2. if the server refuses that, online in the OWN entity of the account's key
+       (``wandb.Api().default_entity``, same project), with a FLAG that says where the run went;
+    3. if that fails too, offline (upload it later with ``scripts/sync_offline_wandb.sh``).
+
+    The answer is remembered: the later runs of the process start where the first one could.
+
+    Args:
+        parameters (dict): Full parameter dict (reads ``wandb.mode``).
+        **init_kwargs: Passed to ``wandb.init`` (entity, project, config, name, group, ...).
+
+    Returns:
+        The W&B run.
+    """
+    mode = (parameters.get("wandb") or {}).get("mode", None)
+    if mode is not None or os.environ.get("WANDB_MODE") in WANDB_LOCAL_MODES:
+        return wandb.init(mode=mode, **init_kwargs)
+    where = f"{init_kwargs.get('entity')}/{init_kwargs.get('project')}"
+    if not _wandb_fallback:
+        try:
+            return wandb.init(mode=None, **init_kwargs)
+        except wandb.errors.Error as error:      # CommError (refused, unreachable, timed out), UsageError, ...
+            _wandb_fallback.update(reason=f"{type(error).__name__}: {error}", entity_ok=init_kwargs.get("entity") is not None)
+    if _wandb_fallback["entity_ok"]:
+        try:
+            # the key's own entity by NAME: with entity=None W&B may choose the user's default team again
+            own_entity = {**init_kwargs, "entity": wandb.Api(timeout=30).default_entity}
+            run = wandb.init(mode=None, **own_entity)
+            print("**********************************************************************\n"
+                  f"*** FLAG: W&B could not start this run in {where}:\n"
+                  f"***   {_wandb_fallback['reason']}\n"
+                  f"*** It is ONLINE in the own entity of this account's key instead: {run.entity}/{run.project}\n"
+                  "**********************************************************************", flush=True)
+            return run
+        except wandb.errors.Error as error:
+            _wandb_fallback.update(entity_ok=False, reason=f"{_wandb_fallback['reason']}; own entity: {type(error).__name__}: {error}")
+    print("**********************************************************************\n"
+          f"*** FLAG: W&B could not start this run ONLINE in {where}:\n"
+          f"***   {_wandb_fallback['reason']}\n"
+          "*** The run is recorded OFFLINE instead. Once this account's key can write to a project,\n"
+          "*** upload it with scripts/sync_offline_wandb.sh.\n"
+          "**********************************************************************", flush=True)
+    return wandb.init(mode="offline", **init_kwargs)
+
+
 # W&B refuses artifact names longer than this (wandb.sdk.artifacts._validators.validate_artifact_name)
 WANDB_ARTIFACT_NAME_MAX = 128
 _shortened_artifact_prefixes = set()

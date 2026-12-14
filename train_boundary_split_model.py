@@ -43,7 +43,8 @@ from gates.training.distributed import resolve_num_gpus
 from gates.training.experiment_utils import build_experiment_params, deep_update, expand_dotted_keys, load_experiments
 from gates.training.training_dataclasses import PathContext
 from gates.training.training_helperfuns import (
-    enable_deterministic_algorithms, ensure_usable_tmpdir, load_parameter_file, set_reproducibility, write_to_file,
+    enable_deterministic_algorithms, ensure_usable_tmpdir, init_wandb_run, load_parameter_file, set_reproducibility,
+    write_to_file,
 )
 
 
@@ -91,8 +92,10 @@ def train_and_evaluate(parameters, model_save_dir):
             print("Warning: 'use_wandb' is true but no 'wandb.project' is given. W&B is not used.")
             use_wandb = parameters["use_wandb"] = False
         else:
-            wandb.init(project=settings["project"], entity=settings.get("entity"), name=model_name,
-                       group=settings.get("group"), config=parameters, tags=settings.get("tags", []))
+            # online where the account's key can write (the entity of the parameter file, else the key's own
+            # entity), offline otherwise: see init_wandb_run and How_Tos/HOW_TO_WandB.md
+            init_wandb_run(parameters, project=settings["project"], entity=settings.get("entity"), name=model_name,
+                           group=settings.get("group"), config=parameters, tags=settings.get("tags", []))
             print(f"W&B run ({'offline' if wandb.run.offline else 'online'}): {wandb.run.url or wandb.run.dir}")
 
     threads = int(parameters.get("dataloader", {}).get("threads", 8))

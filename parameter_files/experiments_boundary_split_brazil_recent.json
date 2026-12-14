@@ -1,5 +1,5 @@
 {
-    "_comment": "Variants of parameter_boundary_split_brazil_recent.json, all on the same soundings (train 2013-2015 every 2nd, validation 2016 every 10th, test 2017 every 2nd) and with the same optimisation. single / four_ratio_sum10 / four_share: the recent configuration with one output, four outputs (contribution / reference, loss term on the sum) and four outputs as background x share. *_scalars: plus the position and time of year of the sounding as scalar inputs. wide_3times_*: the enlarged trunk on the inputs of the paper's model (met at t, t-6, t-12 h, with position channels). paper_*: the paper's trunk on the paper's inputs. *_ctx100 / *_ctx150 / *_ctx100_150: plus coarse context grids around the window (the 100 x 100 window in 2 x 2 blocks, the 150 x 150 window in 3 x 3 blocks, or both), read from the months of parameter_dual_brazil_f2_nolatlon_td24_48_72_ctx100_150_cache.json; *_ctx100_150 holds 193 GiB of training inputs and needs the host memory of 4 GPUs (OVERRIDES='distributed={\"num_gpus\":4} dataloader.batch_size=64', sbatch --gpus=4).",
+    "_comment": "Variants of parameter_boundary_split_brazil_recent.json, all on the same soundings (train 2013-2015 every 2nd, validation 2016 every 10th, test 2017 every 2nd) and with the same optimisation. single / four_ratio_sum10 / four_share: the recent configuration with one output, four outputs (contribution / reference, loss term on the sum) and four outputs as background x share. *_scalars: plus the position and time of year of the sounding as scalar inputs. wide_3times_*: the enlarged trunk on the inputs of the paper's model (met at t, t-6, t-12 h, with position channels). paper_*: the paper's trunk on the paper's inputs. *_ctx100 / *_ctx150 / *_ctx100_150: plus coarse context grids around the window (the 100 x 100 window in 2 x 2 blocks, the 150 x 150 window in 3 x 3 blocks, or both), read from the months of parameter_dual_brazil_f2_nolatlon_td24_48_72_ctx100_150_cache.json; *_ctx100_150 holds 193 GiB of training inputs and needs the host memory of 4 GPUs (OVERRIDES='distributed={\"num_gpus\":4} dataloader.batch_size=64', sbatch --gpus=4). single_scalars_ctx150_all: single_scalars_ctx150 on EVERY sounding of 2013-2015 (44,965) instead of every 2nd: the training split is merged from the two halves of the months (cached_months.train.extra_dirs; the second half is built with parameter_dual_brazil_f2odd_nolatlon_td24_48_72_ctx100_150_cache.json), on 4 GPUs x 128 = 512 soundings per step, i.e. the same number of optimizer steps as the other experiments (87 per epoch); validation and test soundings unchanged. 258 GiB of training inputs: needs a whole node (sbatch --gpus=4); both grids on every sounding (387 GiB) do not fit one. single_scalars_3times*: the fixed whole domain as an input grid (2026-12-05), on the months b5bn cached with met at t, t-6 and t-12 h (the same soundings as every other experiment here; no months with six met times and the whole domain exist). single_scalars_3times: the window alone (156 channels), the control. single_scalars_3times_domain: the whole LPDM domain in 50 x 50 bins instead of the window (input_domain mode 'domain': the same piece of the domain at every node for every sounding, the release marked by four channels that are left unscaled; 160 channels). single_scalars_3times_native_domain: the window plus the whole domain (314 channels). single_scalars_3times_ctx150: the window plus the coarse 150 x 150 grid (310 channels), the moving alternative.",
     "experiments": [
         {
             "name": "single",
@@ -316,6 +316,108 @@
                 "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
                 "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
                 "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d"
+            }
+        },
+        {
+            "name": "single_scalars_ctx150_all",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "cached_months.train.extra_dirs": [
+                    "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/bafaedf2ae618471"
+                ],
+                "cached_months.val.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/3b00b2056c3faaf7",
+                "cached_months.test.dir": "/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/2d679236287e122d",
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "ctx100_*"
+                        }
+                    ]
+                },
+                "distributed": {
+                    "num_gpus": 4
+                },
+                "dataloader.batch_size": 128
+            }
+        },
+        {
+            "name": "single_scalars_3times",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1d63909157534e5a",
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/52d76df262023048",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1d63909157534e5a"
+            }
+        },
+        {
+            "name": "single_scalars_3times_ctx150",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/d15bf194f1e9fba3",
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/5bfd3655b3d9edd7",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/d15bf194f1e9fba3",
+                "input_channels": {
+                    "drop": [
+                        {
+                            "variable": "ctx100_*"
+                        }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "single_scalars_3times_domain",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1374e6e759cfe9f6",
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/2f10b066b5a12add",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/1374e6e759cfe9f6",
+                "input_scaler.scaler_params": {
+                    "ignore_variables": [
+                        "release_marker",
+                        "release_dx",
+                        "release_dy",
+                        "release_distance"
+                    ]
+                }
+            }
+        },
+        {
+            "name": "single_scalars_3times_native_domain",
+            "overrides": {
+                "background_setup.scalar_inputs": [
+                    "release_lat",
+                    "release_lon",
+                    "day_of_year"
+                ],
+                "cached_months.train.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/06d10ba80ce36e3e",
+                "cached_months.val.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/47a05f902ec687d0",
+                "cached_months.test.dir": "/projects/public/b5bn/Nawid/gates_data_cache/BRAZIL/06d10ba80ce36e3e",
+                "input_scaler.scaler_params": {
+                    "ignore_variables": [
+                        "release_marker",
+                        "release_dx",
+                        "release_dy",
+                        "release_distance"
+                    ]
+                }
             }
         }
     ]

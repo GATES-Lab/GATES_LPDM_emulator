@@ -22,6 +22,53 @@ from torch.utils.checkpoint import checkpoint
 import torch_geometric
 import numpy as np
 
+
+# Grids with more nodes than this (the fixed whole-domain grids of gates/data/fixed_grid.py, 2026-10-30) get
+# their inverse-distance edge weights from the vectorised computation below; every smaller grid (all
+# window models: 2,500 or 10,000 nodes) keeps the original per-target loop, bit for bit.
+LARGE_GRID_NODES = 10000
+
+
+def inverse_distance_weights(edge_targets, distances, n_nodes):
+    """Inverse-distance weights of the edges into every target node, scaled so that the weights of
+    a target sum to its number of edges (a ``scatter_mean`` over ``weight * value`` is then the
+    inverse-distance weighted mean of the values).
+
+    Args:
+        edge_targets (list or array of int): target node of every edge.
+        distances (torch.Tensor or np.ndarray, shape (E, 1)): length of every edge (km).
+        n_nodes (int): number of nodes of the lat/lon grid the model is built on. Grids of more than
+            :data:`LARGE_GRID_NODES` nodes use the vectorised computation (the per-target loop is
+            quadratic: minutes to hours for the 67,830 cells of a whole LPDM domain); smaller grids
+            keep the original loop, so every model trained so far is rebuilt exactly as before.
+
+    Returns:
+        torch.Tensor (E, 1), float32.
+    """
+    targets = np.asarray(edge_targets)
+    if int(n_nodes) <= LARGE_GRID_NODES:
+        # the original computation (unchanged): per target node, count * (1/d) / sum(1/d)
+        weights = np.zeros_like(distances)
+        for n in np.unique(targets):
+            same_edges = np.where(targets == n)
+            weights[same_edges] = len(same_edges[0]) * (1 / distances[same_edges]) / np.sum([1 / i for i in distances[same_edges]])
+        return torch.tensor(weights, dtype=torch.float32)
+    dist = distances.numpy() if isinstance(distances, torch.Tensor) else np.asarray(distances)
+    inv = 1.0 / dist.reshape(-1).astype(np.float64)
+    length = int(targets.max()) + 1
+    counts = np.bincount(targets, minlength=length).astype(np.float64)
+    sums = np.bincount(targets, weights=inv, minlength=length)
+    weights = counts[targets] * inv / sums[targets]
+    return torch.tensor(weights.reshape(dist.shape), dtype=torch.float32)
+
+
+def haversine_km(a, b, radius_km=6371.0088):
+    """Great-circle distance in km between the (lat, lon) degree pairs ``a`` and ``b`` (tensors (..., 2))."""
+    lat1, lon1 = torch.deg2rad(a[..., 0]), torch.deg2rad(a[..., 1])
+    lat2, lon2 = torch.deg2rad(b[..., 0]), torch.deg2rad(b[..., 1])
+    h = torch.sin((lat2 - lat1) / 2) ** 2 + torch.cos(lat1) * torch.cos(lat2) * torch.sin((lon2 - lon1) / 2) ** 2
+    return 2 * radius_km * torch.asin(torch.sqrt(torch.clamp(h, 0.0, 1.0)))
+
 def weights_init_normal_rule(m):
     if isinstance(m, nn.Linear):
         n = m.in_features

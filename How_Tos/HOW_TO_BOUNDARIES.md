@@ -162,7 +162,14 @@ Example: `parameter_files/parameter_boundary_split_brazil.json`, with the varian
   as the loader's `freq` does; `months` defaults to all twelve. The splits must not share a year,
   and their months must have been loaded with the same settings apart from `freq`
   (`config.json` of the directory; it is saved with the run). Build missing months with
-  `prepare_dual_data_cache.py`.
+  `prepare_dual_data_cache.py`. A split may be read from several directories that differ only in
+  which soundings of a month they hold: `"extra_dirs": ["<cache>/BRAZIL/<other key>"]` beside
+  `dir` reads the same `years`, `months`, `every` and `offset` from each and merges the soundings
+  in time order. The two halves of a `"freq": 2` build (`"freq_offset"` 0 and 1 in
+  `train_load_data`) are together every sounding, without building months of every sounding
+  (see [below](#every-sounding-with-a-coarse-grid-and-the-transformer-processor)). Directories that
+  were loaded differently, or that hold a sounding twice, are refused; the configurations of the
+  extra directories are saved with the run (`resolved.cache_configs_extra_dirs`).
 - **`input_channels.drop`**: leaves cached channels out, by variable and (optionally) level. The
   example drops the wind speed and angle at four levels, which leaves the 138 meteorological and
   static channels of the paper's model. `variable` may be a shell-style pattern:
@@ -593,6 +600,331 @@ What the runs show:
 
 Limits: three seeds; the seeds of one experiment differ by up to 0.8 ppb on the test year; the
 checkpoint is chosen on 2,173 validation soundings. Not run: the grids without the scalar inputs.
+
+### Transformer processor
+
+`model_parameters.processor_type: "transformer"` replaces the message passing on the mesh by
+global self-attention over the mesh nodes; the keys, the geometry and the cost are described in
+[HOW_TO_PARAMETER_FILE.md](HOW_TO_PARAMETER_FILE.md) (section "`processor_type: "transformer"`").
+It is one override on any experiment of this trainer:
+
+```
+PARAM_FILE=parameter_boundary_split_brazil_recent.json EXPERIMENTS_FILE=experiments_boundary_split_brazil_recent.json \
+    EXPERIMENTS=single_scalars OVERRIDES='model_parameters.processor_type="transformer" seed=28' TAG=transformer_seed28 \
+    sbatch --gpus=2 --time=03:00:00 launch_boundary_split_isambard.sh
+```
+
+**Results (2026-12-04).** The two scalar-input experiments with either processor, three seeds
+each (31, 28, 42; the `gnn` runs are those of the tables above). Test year 2017 (11,176
+soundings), checkpoint chosen on the validation year (`_best_total.pt`), RMSE of the summed
+background in ppb. Evidence:
+`/lus/lfs1aip2/projects/public/u6za/Nawid/recent_config_study/transformer_processor/` (`bg_*.txt`).
+
+| experiment | processor | chosen epochs | validation, mean of the seeds | test, seeds 31 / 28 / 42 | mean | mean of the three predictions | that, minus the `gnn` row [95 % interval over days] |
+|---|---|---|---:|---:|---:|---:|---|
+| `single_scalars` | `gnn` | 43 / 5 / 22 | 6.77 | 6.81 / 6.79 / 7.26 | 6.95 | 6.24 | |
+| `single_scalars` | `transformer` | 23 / 10 / 5 | 7.03 | 7.02 / 6.88 / 7.27 | 7.05 | 6.47 | +0.23 [+0.10, +0.37] |
+| `four_share_scalars` | `gnn` | 14 / 25 / 18 | 6.95 | 6.99 / 6.92 / 7.65 | 7.19 | 6.39 | |
+| `four_share_scalars` | `transformer` | 20 / 7 / 9 | 6.81 | 7.20 / 6.75 / 7.44 | 7.13 | 6.48 | +0.09 [-0.04, +0.21] |
+
+**No gain for the background.** The differences are 0.1 to 0.2 ppb in either direction, inside
+the spread of the seeds of one experiment (0.1 to 0.45 ppb). At the last epoch, where no
+checkpoint is chosen, the mean over the seeds goes from 7.58 to 7.52 ppb with one output and from
+7.43 to 7.54 with the share head (mean of the three predictions: -0.13 [-0.23, -0.02] and +0.12
+[+0.01, +0.23]). Per boundary (share head, chosen checkpoint, mean of the three predictions): north
+54.3 against 52.1 ppb, south 51.3 against 48.1, east 167.0 against 169.3, west 170.8 against 171.7.
+The background head of the dual-head model does not change either, while its footprint head
+improves (results in HOW_TO_PARAMETER_FILE.md). An epoch takes 19.6 s instead of 15.9 (2 GPUs x
+128); the weights in use are 257,857 instead of 277,361 (one output). With a coarse context grid
+the transformer does a little better than the message passing: see the next section.
+
+### Every sounding with a coarse grid and the transformer processor
+
+The background-only model with everything of the sections above at once: the recent configuration
+(six met times), the scalar inputs, the coarse 150 x 150 grid, either processor, and the training
+soundings of 2013-2015 at every 2nd sounding (22,490) or at every sounding (44,965).
+
+**The months of every sounding.** A month of every sounding cannot be built on the 150 x 150
+window: the build needs 0.19 GB of host memory per sounding, i.e. up to 418 GB for the 2,202
+soundings of August 2015, and a node accepts 400 GB. The other half of the soundings was built
+instead (`"freq": 2` with `"freq_offset": 1`, the soundings `[1::2]` of every month):
+
+```
+REPO=/projects/u6za/public/Nawid/GATES_LPDM_emulator SIF=/projects/u6za/data/env/gates_env_v2.sif \
+    PARAM_FILE=parameter_dual_brazil_f2odd_nolatlon_td24_48_72_ctx100_150_cache.json SPLIT=train \
+    sbatch --account=brics.u6za --mem=300G --time=01:00:00 --array=0-8 launch_prepare_data_cache.sh
+```
+
+Nine tasks of 9 to 16 minutes, at most 223 GB each; the result is
+`/projects/public/u6za/Nawid/gates_data_cache/BRAZIL/bafaedf2ae618471` (22,475 soundings, 194 GB,
+923 channels). The trainer merges it with the first half through `cached_months.train.extra_dirs`
+(see "Parameter file" above). Checked on 2026-12-04: the times of the two halves interleave into
+the times of b5bn's cache of every sounding (`75869ea9b896b143`, native inputs with met at t, t-6
+and t-12 h; 44,965 soundings), and the new half has the backgrounds, CAMS values and positions of
+its odd rows, in all 36 months. The 156 channels the two caches share agree to one float32
+rounding step (pressure and temperature bit for bit, winds to 4e-6 m/s, boundary-layer height and
+topography to 0.0005 m), and the first half differs from that cache by exactly the same amounts:
+it is an older build, so bit identity was not to be expected. Every coarse block that lies inside
+the native window is the mean of the native cells it covers (to 1e-6 of the channel's standard
+deviation; four months, six variables, both grids).
+
+**Memory.** One coarse grid on every sounding is 258 GiB of training inputs (44,965 x 2,500 x
+616 values), held once in shared memory: a whole node (`sbatch --gpus=4`; its `/dev/shm` takes
+334 GiB). Both grids on every sounding are 387 GiB and do not fit a node.
+
+**Experiment** `single_scalars_ctx150_all` (`experiments_boundary_split_brazil_recent.json`):
+`single_scalars_ctx150` on every sounding, on 4 GPUs x 128 = 512 soundings per step, which is the
+number of optimizer steps of the other experiments (87 per epoch, 17,400 in 200 epochs).
+Validation (2016, 2,173 soundings) and test (2017, 11,176) are those of every other experiment of
+this file.
+
+```
+PARAM_FILE=parameter_boundary_split_brazil_recent.json EXPERIMENTS_FILE=experiments_boundary_split_brazil_recent.json \
+    EXPERIMENTS=single_scalars_ctx150_all OVERRIDES='model_parameters.processor_type="transformer" seed=28' \
+    TAG=transformer_seed28 sbatch --gpus=4 --time=02:30:00 launch_boundary_split_isambard.sh
+# 1,024 soundings per step:  OVERRIDES='... dataloader.batch_size=256'
+```
+
+A run takes 1 h 10 min to 1 h 30 min (6 minutes to read and scale the inputs; 17.5 s per epoch
+with `gnn`, 21.5 s with `transformer`).
+
+**Results (2026-12-04).** One output, scalar inputs, three seeds each (31, 28, 42); the `gnn`
+rows on every 2nd sounding are the runs of the tables above. Test year 2017, RMSE of the summed
+background in ppb, at the checkpoint chosen on the validation year (`_best_total.pt`) and at the
+last epoch, where nothing is chosen. "Mean pred." is the RMSE of the mean of the three
+predictions. Evidence:
+`/lus/lfs1aip2/projects/public/u6za/Nawid/recent_config_study/every_sounding_transformer/`.
+
+| coarse grid | training soundings | per step | processor | chosen epochs | validation, mean of the seeds | test, seeds 31 / 28 / 42 | mean | mean pred. | last epoch: mean | mean pred. |
+|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 150 | every 2nd | 256 | `gnn` | 12 / 3 / 17 | 6.53 | 6.97 / 6.98 / 6.82 | 6.92 | 6.25 | 7.51 | 7.02 |
+| 150 | every 2nd | 256 | `transformer` | 13 / 3 / 30 | 6.35 | 6.90 / 6.76 / 6.75 | 6.80 | 6.16 | 7.27 | 6.76 |
+| 100 and 150 | every 2nd | 256 | `gnn` | 81 / 90 / 17 | 6.42 | 7.23 / 7.10 / 6.67 | 7.00 | 6.44 | 7.46 | 7.00 |
+| 100 and 150 | every 2nd | 256 | `transformer` | 64 / 5 / 26 | 6.55 | 6.95 / 6.98 / 6.77 | 6.90 | 6.25 | 7.22 | 6.74 |
+| 150 | every | 512 | `gnn` | 80 / 2 / 51 | 6.39 | 6.80 / 7.13 / 6.98 | 6.97 | 6.18 | 7.42 | 6.88 |
+| 150 | every | 512 | `transformer` | 11 / 3 / 12 | 6.25 | 6.88 / 6.68 / 6.39 | 6.65 | 6.11 | 7.25 | 6.63 |
+| 150 | every | 1,024 | `gnn` | 56 / 4 / 52 | 6.52 | 7.10 / 7.05 / 7.01 | 7.05 | 6.35 | 7.77 | 7.12 |
+| 150 | every | 1,024 | `transformer` | 8 / 26 / 6 | 6.51 | 6.90 / 7.09 / 6.69 | 6.89 | 6.25 | 7.72 | 6.83 |
+
+Without a coarse grid (the section above): `gnn` 6.95 (mean pred. 6.24), last epoch 7.58;
+`transformer` 7.05 (6.47), last epoch 7.52.
+
+What the runs show (differences of the mean predictions, with the 95 % interval of a bootstrap
+over the test days):
+
+- **With a coarse grid the transformer is a little better than the message passing; without one
+  it was not.** At the last epoch it is 0.25 ppb lower with the 150 x 150 grid, on every 2nd
+  sounding (-0.26 [-0.37, -0.15]) and on every sounding (-0.25 [-0.37, -0.14]), and with both
+  grids (7.22 against 7.46). At the chosen checkpoint the difference is 0.1 ppb and not
+  separated from zero (-0.09 [-0.20, +0.02] and -0.07 [-0.18, +0.05]); the seed means are 6.80
+  against 6.92 and 6.65 against 6.97, with seeds of one arm 0.1 to 0.5 ppb apart. On the
+  validation year the transformer is lower with the 150 x 150 grid (6.35 against 6.53, 6.25
+  against 6.39) and not with both grids (6.55 against 6.42).
+- **Every sounding instead of every 2nd changes little.** `gnn`: 6.97 against 6.92 at the chosen
+  checkpoint (mean pred. -0.07 [-0.15, +0.02]) and 7.42 against 7.51 at the last epoch (-0.13
+  [-0.21, -0.05]). `transformer`: 6.65 against 6.80, and 7.25 against 7.27. With twice the
+  soundings the model still fits the training data completely (training loss 0.00003 to 0.00006
+  at the last epoch, validation loss 0.10): neighbouring soundings resemble each other, so the
+  extra half adds little that is new.
+- **1,024 soundings per step are worse than 512** at the same learning rate and number of epochs,
+  i.e. with half the optimizer steps (8,600): +0.17 [+0.09, +0.25] at the chosen checkpoint and +0.23
+  [+0.15, +0.31] at the last epoch for `gnn`, and 6.89 against 6.65 (last epoch 7.72 against
+  7.25) for the transformer. An epoch is not faster either (16.3 against 17.6 s, 20.6 against
+  21.6 s). A larger learning rate or more epochs for the larger batch were not tried.
+- **The lowest numbers are those of the transformer with the 150 x 150 grid on every sounding at
+  512 per step**: 6.65 ppb (seeds 6.39 to 6.88), 6.11 for the mean prediction, against 6.95 and
+  6.24 for the message-passing model without a coarse grid on every 2nd sounding. That is 0.3
+  ppb in the seed mean and 0.13 in the mean prediction, from three changes together, none of
+  which is established alone at the chosen checkpoint.
+- **The low bias in the held-out years stays**: -1.3 to -2.3 ppb at the chosen checkpoint and
+  -3.0 to -3.7 at the last epoch in 2017, for every arm; the transformer arms are 0.3 to 0.6 ppb
+  less negative at the last epoch. The spread of the errors is the same for the two processors
+  (6.5 to 6.6 ppb at the last epoch at 256 or 512 per step).
+
+Limits: three seeds and one test year; the checkpoint is chosen on 2,173 validation soundings;
+the learning rate (1e-3) was not retuned for 512 or 1,024 soundings per step; both grids on
+every sounding do not fit a node; the share head, the transformer without its relative bias and
+more training years were not run here. The W&B runs are offline (the key of this account cannot
+write to the `gates-lab` entity).
+
+### The fixed whole domain as the input grid
+
+The windows of the sections above move with the sounding. `input_domain` mode `"domain"`
+(`gates/data/whole_domain.py` in the b5bn working tree; the mode itself is not part of this
+checkout) gives the model the WHOLE LPDM domain instead: its 357 x 190 cells in 50 x 50 bins
+of whole cells (7 or 8 cells by 3 or 4, i.e. 1.6-1.9 by 1.1-1.4 degrees), so node k holds the
+same piece of the domain for every sounding, with the release point marked by four channels
+(`release_marker`, 1 in the bin of the release; `release_dx`, `release_dy`, the bin's offset
+from it in -1..1; `release_distance`). Mode `"native_and_domain"` keeps the window's channels
+and adds the domain's as `dom_*`. The model and its graph are unchanged: 50 x 50 nodes.
+
+**The months** were cached on b5bn with met at t, t-6 and t-12 h and are read by directory
+(no months with six met times exist, and they cannot be built here). They hold the soundings
+of every other experiment of this file (22,490 / 2,173 / 11,176), with the same backgrounds,
+CAMS values and positions (checked on 2026-12-05):
+
+| inputs | train and test (`.../b5bn/Nawid/gates_data_cache/BRAZIL/`) | validation | channels |
+|---|---|---|---:|
+| window | `1d63909157534e5a` | `52d76df262023048` | 156 |
+| whole domain | `1374e6e759cfe9f6` | `2f10b066b5a12add` | 160 |
+| window + whole domain | `06d10ba80ce36e3e` | `47a05f902ec687d0` | 314 |
+| window + coarse grids (three met times) | `d15bf194f1e9fba3` | `5bfd3655b3d9edd7` | 464 (310 without `ctx100_*`) |
+
+Experiments `single_scalars_3times`, `..._domain`, `..._native_domain` and `..._ctx150` of
+`experiments_boundary_split_brazil_recent.json`: the recent trunk and the scalar inputs on these
+months. The release channels are left unscaled
+(`"input_scaler.scaler_params": {"ignore_variables": ["release_marker", ...]}`; a standardised
+one-hot channel would peak near 50). No code was needed: the trainer reads the months as they
+are.
+
+What the two processors know on a domain grid (assumptions, principle 1):
+
+- `gnn`: the "release edges" of the recent trunk join every mesh node to the mesh node of the
+  grid's CENTRAL cell, which on a domain grid is the centre of the domain, not the release. They
+  were left on, as a hub; the release is known through the four channels only.
+- `transformer`: its position features are a node's place relative to the central cell of the
+  grid, i.e. here its place in the domain (the same for every sounding); the offset from the
+  release comes from the channels.
+
+```
+PARAM_FILE=parameter_boundary_split_brazil_recent.json EXPERIMENTS_FILE=experiments_boundary_split_brazil_recent.json \
+    EXPERIMENTS=single_scalars_3times_domain OVERRIDES='model_parameters.processor_type="transformer" seed=28' \
+    TAG=transformer_seed28 sbatch --gpus=2 --time=02:30:00 launch_boundary_split_isambard.sh
+```
+
+**Results (2026-12-05).** Three seeds each (31, 28, 42), 2 GPUs x 128, 200 epochs (16 s per
+epoch with `gnn`, 19 to 20 s with `transformer`). Test year 2017, RMSE of the summed background
+in ppb, at the checkpoint chosen on the validation year and at the last epoch. Evidence:
+`/lus/lfs1aip2/projects/public/u6za/Nawid/recent_config_study/fixed_domain/`.
+
+| inputs (met at t, t-6, t-12 h) | processor | chosen epochs | validation, mean of the seeds | test, seeds 31 / 28 / 42 | mean | mean pred. | last epoch: mean | mean pred. |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| window | `gnn` | 69 / 10 / 9 | 6.59 | 6.59 / 6.95 / 6.80 | 6.78 | 6.10 | 7.11 | 6.41 |
+| window | `transformer` | 52 / 7 / 5 | 6.74 | 6.99 / 7.27 / 6.78 | 7.01 | 6.39 | 7.11 | 6.40 |
+| whole domain | `gnn` | 106 / 119 / 108 | 7.32 | 7.80 / 8.02 / 8.27 | 8.03 | 7.32 | 8.26 | 7.48 |
+| whole domain | `transformer` | 71 / 80 / 79 | 7.36 | 7.73 / 7.79 / 7.67 | 7.73 | 6.88 | 8.04 | 7.06 |
+| window + whole domain | `gnn` | 55 / 13 / 9 | 6.41 | 6.75 / 6.84 / 6.83 | 6.81 | 6.17 | 7.06 | 6.54 |
+| window + whole domain | `transformer` | 82 / 16 / 9 | 6.29 | 6.74 / 6.99 / 6.88 | 6.87 | 6.26 | 7.12 | 6.55 |
+| window + coarse 150 x 150 | `gnn` | 2 / 13 / 11 | 6.58 | 7.25 / 6.36 / 7.23 | 6.95 | 6.31 | 7.26 | 6.70 |
+| window + coarse 150 x 150 | `transformer` | 9 / 3 / 5 | 6.50 | 7.25 / 6.78 / 6.51 | 6.85 | 6.27 | 7.27 | 6.70 |
+
+What the runs show (differences of the mean predictions, 95 % interval over the test days):
+
+- **The whole domain instead of the window is about 1 ppb worse**: +1.22 [+0.93, +1.50] with
+  `gnn`, in every season, and the spread of the errors grows from 6.7 to 8.0 ppb. Bins of 1.6
+  by 1.2 degrees do not carry what the 0.23 x 0.35 degree cells around the sounding carry.
+- **On the domain grid the transformer is better than the message passing**: -0.44 [-0.60,
+  -0.28] at the chosen checkpoint and -0.43 [-0.60, -0.25] at the last epoch (seed means 7.73
+  against 8.03). It is the one input set where attention over all nodes pays for the
+  background at the chosen checkpoint, and where the message passing has no edges from the
+  release. It does not make up the loss against the window (+0.78 [+0.55, +1.01]).
+- **The window plus the whole domain equals the window alone on the test year** (+0.06 [-0.07,
+  +0.20]; 6.81 against 6.78) and is lower on the validation year (6.41 against 6.59; 6.29 with
+  the transformer): the pattern of the coarse grids, context helps 2016 and not 2017, with a
+  more negative bias in 2017 (-0.8 and -1.6 ppb against -0.4). It is slightly better than the
+  moving 150 x 150 grid (-0.15 [-0.28, -0.02]), which with three met times is worse than the
+  window alone (+0.21 [+0.10, +0.33]).
+- **The transformer does not help with the window in the inputs**: +0.28 [+0.18, +0.39] on the
+  window alone, +0.09 [-0.03, +0.22] with the whole domain added, -0.05 [-0.15, +0.05] with the
+  coarse grid; at the last epoch all three are equal.
+- **Three met times are as good as six**: the window model with met at t, t-6, t-12 h scores
+  6.78 ppb (mean pred. 6.10) against 6.95 (6.24) for `single_scalars` with six (+0.14 [+0.01,
+  +0.27] for six), and 7.11 against 7.58 at the last epoch.
+
+Limits: three seeds, one test year, three met times only; the release edges of `gnn` are not
+moved to the release (the fixed-grid model below does that); bins of other sizes were not tried.
+
+### The fixed-grid model trained on the background alone
+
+`train_fixed_grid_model.py` ([HOW_TO_FIXED_GRID.md](HOW_TO_FIXED_GRID.md)) makes the domain
+itself the model grid instead of averaging it onto the window model's 50 x 50 nodes: the 357 x
+190 cells in bins of 2 x 2 give 179 x 95 = 17,005 nodes of 0.47 x 0.70 degrees (16,896 mesh
+nodes), with a graph built from the true bin positions. The release is marked by the same four
+channels and, unlike the section above, by release edges rebuilt for every sounding from its
+own release node. It is a dual trainer whose loss is `(1 - w) * footprint + w * background`
+with `w = loss_functions.bg_loss_weight`: `1.0` trains on the background alone (the footprint
+head receives no gradient). No code was needed for that.
+
+Experiments `bin2_bg_only_100ep_s31` / `_s28` / `_s42` (indices 3 to 5) of
+`experiments_fixed_grid_bin2_gpu4_brazil_f2.json` on
+`parameter_fixed_grid_bin2_brazil_f2_2013-14-15_val2016.json` (trained on 2013-2015, 2016
+chooses the checkpoint, 2017 is predicted afterwards):
+
+```
+export REPO=/projects/u6za/public/Nawid/GATES_LPDM_emulator SIF=/projects/u6za/data/env/gates_env_v2.sif
+PARAM_FILE=parameter_fixed_grid_bin2_brazil_f2_2013-14-15_val2016.json EXPERIMENTS_FILE=experiments_fixed_grid_bin2_gpu4_brazil_f2.json \
+    EXP_INDEX=3 TRAINER=train_fixed_grid_model sbatch --account=brics.u6za --gres=gpu:4 --time=07:00:00 launch_dual_refit_isambard.sh
+# afterwards, inside the container, for checkpoints best_bg and 100:
+python train_fixed_grid_model.py --predict model_runs/<run> --checkpoint best_bg --test_years 2017 --test_freq 2
+```
+
+What is the same as in the window runs of the section above and what is not (the second kind
+are assumptions of the comparison, principle 1):
+
+| | window runs (`single_scalars_3times`) | fixed grid |
+|---|---|---|
+| soundings | 22,490 / 2,173 / 11,176 | the same; 2,170 and 11,175 are predicted (the loader drops the trailing soundings to fill its test batches of 5) |
+| background target | detrended, sum of the four boundaries | the same (the two truths agree to 0.004 ppb) |
+| trunk | 4 blocks, 64 wide, residuals, `release_edges: "both"` | the same settings (3.22 M parameters) |
+| met inputs | t, t-6, t-12 h, standardised per sample | the same variables at the same rounded times, standardised with statistics of the training slots |
+| other inputs | CAMS boundary values, release latitude and longitude and day of year as scalar inputs | the 16 CAMS values as channels on every node (not detrended), the node's place in the grid; no day of year |
+| optimisation | AdamW 1e-3, cosine, 10 warm-up epochs, 256 soundings per step, 200 epochs (17,400 steps) | AdamW 1e-3, cosine, 5 warm-up epochs, 128 per step, 101 epochs (17,675 steps) |
+| chosen checkpoint | lowest validation RMSE (`best_total`) | lowest validation background loss (`best_bg`) |
+| cost | 16 s per epoch on 2 GPUs, 1.8 GPU-hours per run | 2.7 minutes per epoch on 4 GPUs, 18 GPU-hours per run |
+
+**Results (2026-12-05).** Three seeds (31, 28, 42). RMSE of the summed background in ppb on
+the 11,175 soundings of 2017 that every run predicts (the other rows are those of the table
+above; leaving out one sounding changes none of them by more than 0.01), at the checkpoint
+chosen on 2016 and at the last epoch. The last column is the fixed grid's mean prediction
+minus the row's, with a 95 % interval over the 360 test days.
+
+| model (met at t, t-6, t-12 h) | chosen epochs | validation, mean of the seeds | test, seeds 31 / 28 / 42 | mean | mean pred. | last epoch: mean | mean pred. | fixed grid minus this row, chosen checkpoint | last epoch |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| fixed grid 179 x 95, `gnn` | 66 / 42 / 41 | 6.57 | 7.35 / 7.19 / 7.47 | 7.34 | 6.58 | 7.41 | 6.57 | | |
+| window, `gnn` | 69 / 10 / 9 | 6.59 | 6.59 / 6.95 / 6.80 | 6.78 | 6.10 | 7.11 | 6.41 | +0.48 [+0.26, +0.71] | +0.17 [-0.08, +0.42] |
+| whole domain on 50 x 50, `gnn` | 106 / 119 / 108 | 7.32 | 7.80 / 8.02 / 8.27 | 8.03 | 7.32 | 8.26 | 7.48 | -0.74 [-0.96, -0.51] | -0.91 [-1.11, -0.70] |
+| whole domain on 50 x 50, `transformer` | 71 / 80 / 79 | 7.36 | 7.73 / 7.79 / 7.68 | 7.73 | 6.88 | 8.04 | 7.06 | -0.30 [-0.49, -0.09] | -0.48 [-0.67, -0.28] |
+| window + whole domain, `gnn` | 55 / 13 / 9 | 6.41 | 6.75 / 6.84 / 6.83 | 6.81 | 6.17 | 7.06 | 6.54 | +0.42 [+0.20, +0.64] | +0.03 [-0.19, +0.26] |
+
+What the runs show:
+
+- **The fixed grid recovers about 0.7 of the 1.2 ppb that the 50 x 50 whole domain loses**
+  (-0.74 [-0.96, -0.51] against it with `gnn`, -0.30 [-0.49, -0.09] against its transformer).
+  Bins of 2 x 2 cells and release edges at the release come together here, so the runs do not
+  say which of the two it is.
+- **It stays behind the moving window at the chosen checkpoint**: +0.48 [+0.26, +0.71] in the
+  mean prediction, 7.34 against 6.78 in the mean of the seeds, and worse in three seasons (AMJ
+  6.75 against 6.28, JAS 5.90 against 4.87, OND 6.57 against 6.07; JFM 7.36 against 7.48). At
+  the last epoch the two cannot be told apart (+0.17 [-0.08, +0.42]): the window runs lose 0.3
+  ppb between the chosen and the last epoch, the fixed grid nothing.
+- **On the validation year the fixed grid equals the window** (6.57 against 6.59; mean
+  prediction 5.80 against 6.01), as the dual fixed-grid run on b5bn found on 2016, one seed
+  (5.97 against 6.02; `model_runs/_analysis_outputs/fixed_grid_s51_analysis_best_bg_2016test.txt`
+  in the b5bn tree). 2016 chose the checkpoints, so both numbers are optimistic; the gap is in
+  the held-out year only, the pattern of the coarse context grids and of window + whole domain.
+- **Every model here fits the training years**: the fixed grid's training loss falls to 0.003
+  with the validation loss between 0.09 and 0.15 from epoch 10 on (the window run reaches
+  0.0000 against 0.094). More epochs would not help; the chosen epochs lie on a flat, noisy
+  validation curve.
+- **It costs ten times the window model** (18 against 1.8 GPU-hours per run).
+
+Limits: three seeds, one test year; the optimisation (1e-3 at 128 per step, 101 epochs) is the
+window runs' recipe and was not tuned for this grid; the inputs differ from the window runs'
+beyond the grid (table above), so the differences are not the grid's alone; other bins
+(`[1, 1]`, `[4, 4]`) were not tried; the scores come from study scripts outside the repository
+(`fg_score.py`, `fg_paired.py` in the evidence folder), not from `gates/evaluation/`. Evidence:
+`/lus/lfs1aip2/projects/public/u6za/Nawid/recent_config_study/fixed_domain/`.
+
+**The transformer processor on the fixed grid (2026-12-06).** The trainer accepts
+`processor_type: "transformer"` on a coarser H3 mesh under the same 179 x 95 grid
+(`model_parameters.resolution` 3 = 4,915 mesh nodes, 2 = 739, instead of 16,896), with every mesh
+node's offset from the release of its sounding in place of the release edges. Background only,
+three seeds, test 2017, mean of the seeds / mean prediction: transformer on 739 nodes 7.29 / 6.54
+(equal to the message passing on 16,896 nodes, 7.34 / 6.58, at a quarter of its time, and 0.43
+[0.23, 0.64] better than the message passing on 739 nodes, 7.81 / 6.98); on 4,915 nodes without
+the relative bias 7.43 / 6.81 against 7.72 / 6.81 for the message passing. The window model stays
+ahead (6.78 / 6.10; +0.44 [+0.21, +0.67] for the best fixed-grid model). Method, costs, table
+and limits: [HOW_TO_FIXED_GRID.md](HOW_TO_FIXED_GRID.md), section 6.
 
 ### Launching
 

@@ -11,7 +11,7 @@ from torch_geometric.data import Data
 from torch_geometric.utils import to_dense_batch
 from torch_scatter import scatter_mean
 
-from model.layers.graph_net_block import MLP
+from model.layers.graph_net_block import MLP, inverse_distance_weights
 import math
 
 
@@ -184,14 +184,8 @@ class SatelliteDecoder(torch.nn.Module):
         self.h3_distances = np.array(self.h3_distances)
         self.norm_distances = torch.tensor(self.h3_distances/50, dtype=torch.float32) ### note that 50 here is because of resolutioN!!!!! 
 
-        self.edge_weights = np.zeros_like(self.h3_distances)
-
-        for n in np.unique(edge_targets):
-            same_edges = np.where(edge_targets==n)
-
-            self.edge_weights[same_edges] = len(same_edges[0])*(1/self.h3_distances[same_edges])/np.sum([1/i for i in self.h3_distances[same_edges]])
-        
-        self.edge_weights = torch.tensor(self.edge_weights, dtype=torch.float32)
+        # (model.layers.graph_net_block.inverse_distance_weights: the original loop up to 10,000 grid nodes)
+        self.edge_weights = inverse_distance_weights(edge_targets, self.h3_distances, len(lat_lons))
 
         if self.concat_neighbours:
             self.node_decoder = MLP(
@@ -475,14 +469,8 @@ class SatelliteDecoderPredictor(torch.nn.Module):
         self.h3_distances = np.array(self.h3_distances)
         self.norm_distances = torch.tensor(self.h3_distances/50, dtype=torch.float32) ### note that 50 here is because of resolutioN!!!!! 
 
-        self.edge_weights = np.zeros_like(self.h3_distances)
-
-        for n in np.unique(edge_targets):
-            same_edges = np.where(edge_targets==n)
-
-            self.edge_weights[same_edges] = len(same_edges[0])*(1/self.h3_distances[same_edges])/np.sum([1/i for i in self.h3_distances[same_edges]])
-        
-        self.edge_weights = torch.tensor(self.edge_weights, dtype=torch.float32)
+        # (model.layers.graph_net_block.inverse_distance_weights: the original loop up to 10,000 grid nodes)
+        self.edge_weights = inverse_distance_weights(edge_targets, self.h3_distances, len(lat_lons))
 
         if self.concat_neighbours:
             self.node_decoder = MLP(
@@ -753,14 +741,8 @@ class SatelliteDecoderConvPredictor(torch.nn.Module):
         self.h3_distances = np.array(self.h3_distances)
         self.norm_distances = torch.tensor(self.h3_distances/50, dtype=torch.float32) ### note that 50 here is because of resolutioN!!!!! 
 
-        self.edge_weights = np.zeros_like(self.h3_distances)
-
-        for n in np.unique(edge_targets):
-            same_edges = np.where(edge_targets==n)
-
-            self.edge_weights[same_edges] = len(same_edges[0])*(1/self.h3_distances[same_edges])/np.sum([1/i for i in self.h3_distances[same_edges]])
-        
-        self.edge_weights = torch.tensor(self.edge_weights, dtype=torch.float32)
+        # (model.layers.graph_net_block.inverse_distance_weights: the original loop up to 10,000 grid nodes)
+        self.edge_weights = inverse_distance_weights(edge_targets, self.h3_distances, len(lat_lons))
 
         if self.concat_neighbours:
             self.node_decoder = MLP(

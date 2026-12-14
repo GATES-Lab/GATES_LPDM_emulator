@@ -141,7 +141,8 @@ If you are submitting jobs via SLURM or similar, W&B will still work as long as 
 
 ### Isambard-AI: online when credentials exist, offline otherwise
 
-The Isambard launchers (`launch_boundary_split_isambard.sh`, `launch_dual_zarr_isambard.sh`) choose
+The Isambard launchers (`launch_boundary_split_isambard.sh`, `launch_dual_zarr_isambard.sh`,
+`launch_dual_refit_isambard.sh`) choose
 the mode themselves when `WANDB_MODE` is not set: **online** if `~/.netrc` holds W&B credentials
 and `api.wandb.ai` answers from the compute node, otherwise **offline**, with a `*** FLAG` line in
 the job log. Credentials belong to the unix account, so each project account (e.g.
@@ -160,6 +161,60 @@ scripts/sync_offline_wandb.sh wandb/wandb/offline-run-20261201_121913-dowf79x0  
 
 An uploaded run keeps its name, configuration, per-epoch history and system metrics, and goes to
 the project and entity of its parameter file.
+
+**A parameter file can still force a mode.** The dual trainers pass `"wandb": {"mode": ...}` of
+the parameter file (or of an experiment's overrides) to `wandb.init`, and that takes precedence
+over the launcher's choice: with `"mode": "offline"` in the file a run is recorded offline even
+when the job log says `WANDB_MODE=online`. Leave the key out to follow the launcher (online when
+it can be, offline otherwise); the files that carried `"mode": "offline"` from the time before
+this account had credentials (the base file and the experiment files of the transformer and
+grid-trunk studies, and the two `..._ctx100_150_cache.json` files) had it removed on 2026-12-04.
+A run that is online prints its `https://wandb.ai/...` address at the start of the job log, an
+offline one the `wandb sync` command for its directory.
+
+**Credentials and a route are not enough: the key must be allowed to write to the project.** The
+launcher's check cannot see that. The dual trainers and the background-only trainer
+(`train_boundary_split_model.py`) therefore start their runs through
+`init_wandb_run` (`gates/training/training_helperfuns.py`, tests
+`tests/test_wandb_online_fallback.py`), which tries, in this order:
+
+1. online in the entity of the parameter file (`gates-lab`);
+2. if the server refuses that: online in the **own entity of the account's key**
+   (`wandb.Api().default_entity`), same project name, with a `*** FLAG` in the job log that says
+   where the run went;
+3. if that fails too: offline, with a `*** FLAG`, and the job goes on.
+
+Before 2026-12-04 a job whose run the server refused died at `wandb.init` after loading its data.
+A `"mode"` in the parameter file, or `WANDB_MODE=offline` at submission, switches all of this off.
+
+State on 2026-12-05 for the u6za account: `~/.netrc` holds a key of the W&B user `nerdk312`, who
+is listed as a member of the team `gates-lab`, but the server answers every request for
+`gates-lab/Dual-FP-BG-Training` and `gates-lab/BoundaryCondition-Training` with HTTP 403, "the
+provided API key cannot access this resource". The key can write to the user's own entity, so
+**the runs of this account go online to `nerdk312/Dual-FP-BG-Training`** (and
+`nerdk312/BoundaryCondition-Training` for the background-only trainer; step 2), where the
+runs recorded offline on 3 to 5 December were uploaded as well (the transformer-processor,
+grid-trunk and window-size studies). Check the access to the team's project with
+
+```bash
+apptainer exec /projects/u6za/data/env/gates_env_v2.sif python -c \
+  "import wandb; print(next(iter(wandb.Api().runs('gates-lab/Dual-FP-BG-Training', per_page=1))).name)"
+```
+
+(a run name = access; the 403 message = none). That needs a fix on the W&B side (the user's seat
+or role in the team, or a key that can write there); the parameter files then need no change and
+new runs go to the team's project by themselves (step 1). Runs that are in the personal entity
+by then stay there unless they are moved in the W&B interface.
+
+**`wandb sync` reports success for an upload the server refused**: it prints "done." and leaves a
+`*.synced` marker. `scripts/sync_offline_wandb.sh` therefore looks every run up on the server
+after the upload, removes the marker of a run that is not there (so that the next call uploads
+it) and fails. To upload to another entity or project than the runs' own, set `ENTITY` /
+`PROJECT`:
+
+```bash
+ENTITY=nerdk312 scripts/sync_offline_wandb.sh wandb/wandb/offline-run-20261204_184616-qhj4s9p5
+```
 
 ### GPU system metrics inside the Apptainer container
 

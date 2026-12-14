@@ -26,6 +26,8 @@ from gates.data.grid import require_applied as require_applied_grid_order
 from gates.data.input_domain import require_resolved as require_resolved_input_domain
 
 from model.forecast import GraphSatelliteDualForecaster
+from model.grid_forecast import GridSatelliteDualForecaster
+from model.layers.grid_trunk import TRUNK_TYPES
 
 
 def _trim_dual_to_batch_size(inputs, fps, bgs, batch_size):
@@ -326,6 +328,38 @@ def fp_mass_test_metrics(mass_criterion, fp_test_out, target, nan_mask=None):
     return metrics
 
 
+def build_dual_model(parameters, training_ctx):
+    """The dual-head network of ``parameters["model_parameters"]`` on the grid of ``training_ctx``.
+
+    ``model_parameters.trunk_type`` chooses the trunk: ``"mesh"`` (default, also without the key)
+    builds ``GraphSatelliteDualForecaster`` exactly as before the key existed; ``"grid_vit"`` and
+    ``"grid_unet"`` build ``GridSatelliteDualForecaster`` (model/layers/grid_trunk.py), which has
+    no mesh and therefore no dynamic (wind) mesh edges.
+    """
+    model_parameters = copy.deepcopy(parameters["model_parameters"])
+    decoder = model_parameters.pop("decoder", "conv")
+    num_classes = model_parameters.pop("num_classes", 1)
+    trunk_type = model_parameters.pop("trunk_type", "mesh")
+    if trunk_type not in TRUNK_TYPES:
+        raise ValueError(f"model_parameters.trunk_type must be one of {list(TRUNK_TYPES)}, got {trunk_type!r}")
+    common = dict(
+        feature_dim=training_ctx.n_variables,
+        aux_dim=training_ctx.aux_dim,
+        num_classes=num_classes,
+        # a rectangular grid (fixed whole-domain grids) sets input_height / input_width on the context
+        input_height=getattr(training_ctx, "input_height", None) or training_ctx.size,
+        input_width=getattr(training_ctx, "input_width", None) or training_ctx.size,
+        decoder_type=decoder,
+    )
+    dynamic_edges = dual_dynamic_edge_kwargs(parameters)
+    if trunk_type == "mesh":
+        return GraphSatelliteDualForecaster(training_ctx.grid, whole_world=False, **common,
+                                            **model_parameters, **dynamic_edges)
+    if dynamic_edges:
+        raise ValueError(f"dynamic_edges are edges of the mesh: not available with trunk_type {trunk_type!r}")
+    return GridSatelliteDualForecaster(training_ctx.grid, trunk_type=trunk_type, **common, **model_parameters)
+
+
 def setup_dual_model(parameters, training_ctx, paths_ctx):
     """Instantiate the dual-head model, optimizer, per-head criteria and early stopping.
 
@@ -370,23 +404,7 @@ def setup_dual_model(parameters, training_ctx, paths_ctx):
 
     lr = parameters["learning_rate"]
 
-    model_parameters = copy.deepcopy(parameters["model_parameters"])
-    decoder = model_parameters.pop("decoder", "conv")
-    num_classes = model_parameters.pop("num_classes", 1)
-
-    model = GraphSatelliteDualForecaster(
-        training_ctx.grid,
-        whole_world=False,
-        feature_dim=training_ctx.n_variables,
-        aux_dim=training_ctx.aux_dim,
-        num_classes=num_classes,
-        # a rectangular grid (fixed whole-domain grids) sets input_height / input_width on the context
-        input_height=getattr(training_ctx, "input_height", None) or training_ctx.size,
-        input_width=getattr(training_ctx, "input_width", None) or training_ctx.size,
-        decoder_type=decoder,
-        **model_parameters,
-        **dual_dynamic_edge_kwargs(parameters),
-    )
+    model = build_dual_model(parameters, training_ctx)
 
     loss_cfg = parameters["loss_functions"]
 

@@ -15,6 +15,7 @@ from typing import Optional
 from model.layers.encoder import SatelliteEncoder
 from model.layers.decoder import SatelliteDecoder, SatelliteDecoderPredictor, SatelliteDecoderConvPredictor, ExitCurtainHead
 from model.layers.processor import SatelliteProcessor
+from model.layers.transformer_processor import transformer_processor_kwargs
 import numpy as np
 
 
@@ -193,7 +194,8 @@ class GraphSatelliteBackgroundPredictor(torch.nn.Module): #, PyTorchModelHubMixi
         higher_mesh_res=0,
         num_mesh_levels=1,
         idx_latlon=None,
-        concat_decoder_neighbours=False, concat_decoder_neighbours_2=False, better_meshnodes=False, scatter="mean",disaggregated=False, batchsize=5, attention=False, release_coords="default", release_edges=False, decoder_append_latlon=False, concat_enc_neighbours=False,initial_enc=False, num_classes=4, decoder_type:str = "conv", input_height=100, input_width=100
+        concat_decoder_neighbours=False, concat_decoder_neighbours_2=False, better_meshnodes=False, scatter="mean",disaggregated=False, batchsize=5, attention=False, release_coords="default", release_edges=False, decoder_append_latlon=False, concat_enc_neighbours=False,initial_enc=False, num_classes=4, decoder_type:str = "conv", input_height=100, input_width=100,
+        processor_type: str = "gnn", transformer_heads: int = 4, transformer_mlp_ratio: float = 4.0, transformer_relative_bias: bool = True
     ):
         """
         Graph Weather Model based off https://arxiv.org/pdf/2202.07575.pdf
@@ -268,6 +270,9 @@ class GraphSatelliteBackgroundPredictor(torch.nn.Module): #, PyTorchModelHubMixi
             hidden_layers_processor_edge=hidden_layers_processor_edge,
             mlp_norm_type=norm_type, dropout=dropout, scatter=scatter, disaggregated=disaggregated, attention=attention, attention_mask=self.encoder.attention_mask,
             residuals=residuals,
+            # {} for processor_type "gnn" (the call is then the one above, unchanged)
+            **transformer_processor_kwargs(processor_type, self.encoder.base_h3_grid, lat_lons, release_coords,
+                                           transformer_heads, transformer_mlp_ratio, transformer_relative_bias),
         )
 
         # ``residuals`` selects the residual mesh-node update inside every processor block, as in
@@ -378,6 +383,8 @@ class GraphSatelliteDualForecaster(torch.nn.Module):  # , PyTorchModelHubMixin
         fp_output_dim: Optional[int] = None, bg_output_dim: Optional[int] = None,
         wind_mesh_edges: bool = False, wind_indices=None,
         decoder_skip=False,
+        processor_type: str = "gnn", transformer_heads: int = 4, transformer_mlp_ratio: float = 4.0, transformer_relative_bias: bool = True,
+        dynamic_release_marker=None, transformer_release_marker=None,
     ):
         """
         Args:
@@ -403,6 +410,24 @@ class GraphSatelliteDualForecaster(torch.nn.Module):  # , PyTorchModelHubMixin
                 processor block; node set unchanged). See SatelliteEncoder.
             release_edges: False, True / "out" (release node -> every mesh node) or "both"
                 (additionally every mesh node -> release node).
+            dynamic_release_marker: None (default) or the index of the input channel that marks the
+                release node (1 there, 0 elsewhere): the release edges are then built per sample from
+                that node (fixed whole-domain grids, gates/data/fixed_grid.py). See SatelliteEncoder.
+            processor_type: "gnn" (default) = the message-passing processor, as before. "transformer"
+                = ``num_blocks`` blocks of global self-attention over the mesh nodes, which know their
+                position relative to the release point (model/layers/transformer_processor.py). The
+                mesh edges (``release_edges``, ``num_mesh_levels``, wind edges) are then not used.
+            transformer_heads / transformer_mlp_ratio / transformer_relative_bias: transformer only:
+                attention heads (must divide ``node_dim``), width of each block's MLP as a multiple of
+                ``node_dim``, and whether the attention gets a learned bias from the offset between
+                two nodes. Same meaning in ``GraphSatelliteBackgroundPredictor`` and
+                ``GraphSatelliteExitForecaster``.
+            transformer_release_marker: transformer on a fixed whole-domain grid only: None (default)
+                or the index of the input channel that marks the release node (1 there, 0
+                elsewhere). ``release_coords`` is then a fixed (lat, lon) reference point (the centre
+                of the domain) and every mesh node also gets its offset from the release of its
+                sample (model/layers/transformer_processor.py). The counterpart of
+                ``dynamic_release_marker`` for the transformer, which has no edges.
             bg_output_dim: Per-node intermediate output dimension of the background head
                 (the per-node features that are flattened/pooled into ``num_classes``).
                 Defaults to ``output_dim``.
@@ -431,7 +456,7 @@ class GraphSatelliteDualForecaster(torch.nn.Module):  # , PyTorchModelHubMixin
             hidden_layers_processor_edge=hidden_layers_processor_edge,
             mlp_norm_type=norm_type,
             use_checkpointing=use_checkpointing, dropout=dropout, higher_res=higher_mesh_res, num_mesh_levels=num_mesh_levels, idx_latlon=idx_latlon, better_meshnodes=better_meshnodes, attention=attention, release_coords=release_coords, release_edges=release_edges, concat_enc_neighbours=concat_enc_neighbours, initial_enc=initial_enc,
-            wind_mesh_edges=wind_mesh_edges, wind_indices=wind_indices,
+            wind_mesh_edges=wind_mesh_edges, wind_indices=wind_indices, dynamic_release_marker=dynamic_release_marker,
         )
         if not encode_edges:
             edge_dim = 2
@@ -453,7 +478,12 @@ class GraphSatelliteDualForecaster(torch.nn.Module):  # , PyTorchModelHubMixin
             hidden_layers_processor_edge=hidden_layers_processor_edge,
             mlp_norm_type=norm_type, dropout=dropout, scatter=scatter, disaggregated=disaggregated, attention=attention, attention_mask=self.encoder.attention_mask,
             residuals=residuals,
+            # {} for processor_type "gnn" (the call is then the one above, unchanged)
+            **transformer_processor_kwargs(processor_type, self.encoder.base_h3_grid, lat_lons, release_coords,
+                                           transformer_heads, transformer_mlp_ratio, transformer_relative_bias,
+                                           transformer_release_marker),
         )
+        self.transformer_release_marker = None if transformer_release_marker is None else int(transformer_release_marker)
 
         # ``residuals`` selects the residual mesh-node update inside every processor block (as
         # documented in How_Tos/HOW_TO_PARAMETER_FILE.md). Both decoder heads always read the
@@ -535,7 +565,12 @@ class GraphSatelliteDualForecaster(torch.nn.Module):  # , PyTorchModelHubMixin
               - ``"background"``: whole-grid background output ``[B, num_classes]``
         """
         x, edge_idx, edge_attr = self.encoder(features)
-        x = self.processor(x, edge_idx, edge_attr, batch=self.encoder.batch_size)
+        if getattr(self, "transformer_release_marker", None) is None:
+            x = self.processor(x, edge_idx, edge_attr, batch=self.encoder.batch_size)
+        else:
+            # fixed grid + transformer: the grid node of the release of every sample (the marker channel is 1 there)
+            release_node = features[:, :, self.transformer_release_marker].argmax(dim=1)
+            x = self.processor(x, edge_idx, edge_attr, batch=self.encoder.batch_size, release_node=release_node)
 
         footprint = self.fp_decoder(x, features)
         background = self.bg_decoder(x, features)
@@ -586,6 +621,7 @@ class GraphSatelliteExitForecaster(torch.nn.Module):
         release_coords="default", release_edges=False, concat_enc_neighbours=False, initial_enc=False,
         n_outputs: int = 1, input_height=100, input_width=100, head_hidden_dim: int = 0,
         wind_mesh_edges: bool = False, wind_indices=None,
+        processor_type: str = "gnn", transformer_heads: int = 4, transformer_mlp_ratio: float = 4.0, transformer_relative_bias: bool = True,
     ):
         super().__init__()
         self.feature_dim = feature_dim
@@ -625,6 +661,9 @@ class GraphSatelliteExitForecaster(torch.nn.Module):
             hidden_layers_processor_edge=hidden_layers_processor_edge,
             mlp_norm_type=norm_type, dropout=dropout, scatter=scatter, disaggregated=disaggregated, attention=attention, attention_mask=self.encoder.attention_mask,
             residuals=residuals,
+            # {} for processor_type "gnn" (the call is then the one above, unchanged)
+            **transformer_processor_kwargs(processor_type, self.encoder.base_h3_grid, lat_lons, release_coords,
+                                           transformer_heads, transformer_mlp_ratio, transformer_relative_bias),
         )
 
         print("set up exit-curtain head")

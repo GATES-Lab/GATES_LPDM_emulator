@@ -31,7 +31,7 @@ from torch_geometric.data import Data
 from torch_scatter import scatter_mean
 from torch_geometric.utils import to_dense_adj
 
-from model.layers.graph_net_block import MLP
+from model.layers.graph_net_block import MLP, inverse_distance_weights, haversine_km
 
 
 def concat_group_by(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
@@ -95,7 +95,7 @@ class SatelliteEncoder(torch.nn.Module):
         mlp_norm_type="LayerNorm",
         use_checkpointing: bool = False,
         dropout=0, v2_edges=False, input_names=None, higher_res=0, idx_latlon=None, better_meshnodes=True, attention=False, release_coords="default", release_edges=False, concat_enc_neighbours=False, initial_enc=False,
-        wind_mesh_edges=False, wind_indices=None, num_mesh_levels=1
+        wind_mesh_edges=False, wind_indices=None, num_mesh_levels=1, dynamic_release_marker=None
 
     ):
         """
@@ -117,6 +117,10 @@ class SatelliteEncoder(torch.nn.Module):
             use_checkpointing: Whether to use gradient checkpointing to use less memory
             release_coords - latlon coordinates of the release point
             release_edges - bool, if true connect all nodes in abstract layer to corresponding release node
+            dynamic_release_marker - None (default) or the index of an input channel that is 1 at the
+                release node and 0 elsewhere (the ``release_marker`` of a fixed whole-domain grid,
+                gates/data/fixed_grid.py): the release edges are then built PER SAMPLE in forward(),
+                from that sample's release node, instead of once from the grid's central node
 
         modifications to og code:
             - adapted to work in the whole world or only for the area defined by the lat lon coords 
@@ -146,7 +150,17 @@ class SatelliteEncoder(torch.nn.Module):
             raise ValueError(f"release_edges must be false, true, 'out' or 'both', got {release_edges!r}")
         self.release_mode = None if not release_edges else ("both" if release_edges == "both" else "out")
         self.release_edges = release_edges
-        if self.release_edges:
+        # Dynamic release edges (fixed-grid model, 2026-10-30): on a fixed grid the release point moves from
+        # sample to sample, so the release edges (release mesh node -> every other mesh node, and back in
+        # mode "both"; attributes [distance, dlat, dlon, flag(s)] as the static ones) are built in forward()
+        # from the one-hot input channel ``dynamic_release_marker``. None = the static edges below.
+        self.dynamic_release_marker = None if dynamic_release_marker is None else int(dynamic_release_marker)
+        if self.dynamic_release_marker is not None and not self.release_edges:
+            raise ValueError("dynamic_release_marker needs release_edges (true, 'out' or 'both')")
+        if self.dynamic_release_marker is not None and wind_mesh_edges:
+            raise ValueError("dynamic_release_marker cannot be combined with wind_mesh_edges")
+        self.release_h3 = None
+        if self.release_edges and self.dynamic_release_marker is None:
             if release_coords=="default":
                 size = int(np.sqrt(len(lat_lons)))
                 release_coords = lat_lons[np.ravel_multi_index([int(size/2), int(size/2)], (size,size))]
@@ -209,6 +223,10 @@ class SatelliteEncoder(torch.nn.Module):
         self.base_h3_map = {h_i: i for i, h_i in enumerate(self.base_h3_grid)}
         
         self.num_h3 = len(self.base_h3_grid)
+        if self.dynamic_release_marker is not None:
+            # (lat, lon) of every mesh node and the mesh node of every grid node, for the per-sample release edges
+            self.mesh_latlon = torch.tensor([h3.h3_to_geo(h) for h in self.base_h3_grid], dtype=torch.float32)
+            self.grid_to_mesh = torch.tensor([self.base_h3_map[h] for h in self.h3_grid], dtype=torch.long)
 
 
         # Now have the h3 grid mapping, the one-directional graph of edges connecting lat/lon to h3 nodes
@@ -237,13 +255,9 @@ class SatelliteEncoder(torch.nn.Module):
         #self.h3_distances /= self.h3_distances.max()
 
         # create inverse distance weights for each set of weights that goes to the same node
-        self.edge_weights = np.zeros_like(self.h3_distances)
-        for n in np.unique(edge_targets):
-            same_edges = np.where(edge_targets==n)
-
-            self.edge_weights[same_edges] = len(same_edges[0])*(1/self.h3_distances[same_edges])/np.sum([1/i for i in self.h3_distances[same_edges]])
-        
-        self.edge_weights = torch.tensor(self.edge_weights, dtype=torch.float32)
+        # (model.layers.graph_net_block.inverse_distance_weights: the original loop up to 10,000 grid
+        # nodes, vectorised above that)
+        self.edge_weights = inverse_distance_weights(edge_targets, self.h3_distances, len(lat_lons))
 
 
         # Build the default graph
@@ -391,6 +405,7 @@ class SatelliteEncoder(torch.nn.Module):
         if self.attention:
             self.attention_mask = self.attention_mask.to(features.device)
         #print(features.size(), torch.flatten(torch.from_numpy(self.edge_weights)).size())
+        raw_features = features   # (batch, grid nodes, channels): read by the dynamic release edges
 
 
         if self.initial_enc:
@@ -460,6 +475,11 @@ class SatelliteEncoder(torch.nn.Module):
         #mesh_edge_attrs = torch.tensor(mesh_edge_attrs)
         mesh_edge_idx = torch.cat([self.mesh_graph.edge_index+ i * torch.max(self.mesh_graph.edge_index) + i for i in range(batch_size) ], dim=1)
 
+        if self.dynamic_release_marker is not None:
+            dyn_idx, dyn_attrs = self._dynamic_release_edges(raw_features)
+            mesh_edge_idx = torch.cat([mesh_edge_idx, dyn_idx], dim=1)
+            mesh_edge_attrs = torch.cat([mesh_edge_attrs, self.mesh_edge_encoder(dyn_attrs)], dim=0)
+
         #mesh_edge_idx = self.mesh_graph.edge_index
 
         
@@ -469,6 +489,44 @@ class SatelliteEncoder(torch.nn.Module):
             mesh_edge_idx,
             mesh_edge_attrs
         )  # New graph
+
+    def _dynamic_release_edges(self, raw_features):
+        """Release edges of every sample of the batch, from the sample's release node.
+
+        The release node of sample ``b`` is the grid node where the input channel
+        ``dynamic_release_marker`` is largest (1 at the release, 0 elsewhere); its mesh node is
+        connected to every other mesh node of the sample (release -> node; in mode "both" also
+        node -> release). Attributes follow the static release edges: [distance (km), source lat -
+        target lat, source lon - target lon, is-release->node, (is-node->release)].
+
+        Returns:
+            edge_index (2, E) long in the batched node numbering (sample b's mesh nodes start at
+            b * num_h3), edge_attr (E, 4 or 5) float32, before the edge encoder.
+        """
+        device = raw_features.device
+        b, n = raw_features.shape[0], self.num_h3
+        self.grid_to_mesh = self.grid_to_mesh.to(device)
+        self.mesh_latlon = self.mesh_latlon.to(device)
+        release_mesh = self.grid_to_mesh[raw_features[:, :, self.dynamic_release_marker].argmax(dim=1)]   # (b,)
+        nodes = torch.arange(n, device=device)
+        src = release_mesh[:, None].expand(b, n)
+        dst = nodes[None, :].expand(b, n)
+        keep = dst != src                                              # no edge from the release to itself
+        offsets = (torch.arange(b, device=device) * n)[:, None].expand(b, n)
+        src_flat, dst_flat = (src + offsets)[keep], (dst + offsets)[keep]
+        rel = self.mesh_latlon[release_mesh][:, None, :].expand(b, n, 2)[keep]   # (E, 2)
+        oth = self.mesh_latlon[None, :, :].expand(b, n, 2)[keep]
+        dist = haversine_km(rel, oth)[:, None]
+        ones, zeros = torch.ones_like(dist), torch.zeros_like(dist)
+        both = getattr(self, "release_mode", None) == "both"
+        out_attrs = torch.cat([dist, rel - oth, ones] + ([zeros] if both else []), dim=-1)
+        edge_index = torch.stack([src_flat, dst_flat])
+        edge_attr = out_attrs
+        if both:
+            in_attrs = torch.cat([dist, oth - rel, zeros, ones], dim=-1)
+            edge_index = torch.cat([edge_index, torch.stack([dst_flat, src_flat])], dim=1)
+            edge_attr = torch.cat([out_attrs, in_attrs], dim=0)
+        return edge_index, edge_attr
 
     def create_mesh_graph(self) -> Data:
         """
@@ -488,7 +546,9 @@ class SatelliteEncoder(torch.nn.Module):
         # follows the attribute count, so nothing changes when release_edges is False.
         # (Rewritten 2026-09-26: the previous branch pointed the edges INTO the release node and
         # reused the last neighbour's distance/offsets as the edge attributes.)
-        release_loc = h3.h3_to_geo(self.release_h3) if self.release_edges else None
+        # dynamic release edges: the flag columns stay (same edge-attribute width), the static edges are not built
+        static_release = bool(self.release_edges) and getattr(self, "dynamic_release_marker", None) is None
+        release_loc = h3.h3_to_geo(self.release_h3) if static_release else None
         both = getattr(self, "release_mode", None) == "both"
         # flag columns: [is release->node edge] and, in "both" mode, [is node->release edge]
         regular_flag = ([0.0, 0.0] if both else [0.0]) if self.release_edges else []
@@ -511,7 +571,7 @@ class SatelliteEncoder(torch.nn.Module):
                     # this except will be triggered if h (one of the neighbouring points to h3_index) is not in the list
                     # this can only happen if using a reduced domain (whole_world = False), at the edges of this domain
                     continue
-            if self.release_edges:
+            if static_release:
                 if h3_index != self.release_h3 and (self.release_h3 not in h_points):
                     # long-range edge release -> h3_index (adjacent nodes already have a k-ring edge);
                     # attributes follow the regular convention [distance, src-dst lat, src-dst lon]
@@ -668,13 +728,9 @@ class FixedSatelliteEncoder(torch.nn.Module):
         self.h3_distances /= self.h3_distances.max()
 
         # create inverse distance weights for each set of weights that goes to the same node
-        self.edge_weights = np.zeros_like(self.h3_distances)
-        for n in np.unique(edge_targets):
-            same_edges = np.where(edge_targets==n)
-
-            self.edge_weights[same_edges] = len(same_edges[0])*(1/self.h3_distances[same_edges])/np.sum([1/i for i in self.h3_distances[same_edges]])
-        
-        self.edge_weights = torch.tensor(self.edge_weights, dtype=torch.float32)
+        # (model.layers.graph_net_block.inverse_distance_weights: the original loop up to 10,000 grid
+        # nodes, vectorised above that)
+        self.edge_weights = inverse_distance_weights(edge_targets, self.h3_distances, len(lat_lons))
 
 
         # Build the default graph

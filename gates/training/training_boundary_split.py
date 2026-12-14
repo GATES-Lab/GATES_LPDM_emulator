@@ -121,11 +121,14 @@ def parameter_counts(model, parameters):
     Two groups are built but never used, so they receive no gradient: the encoder's all-zero mesh
     placeholder (``encoder.h3_nodes``, mesh nodes x input width) and, with the conv decoder, the
     decoder's MLP (``decoder.node_decoder``; the conv decoder goes from the mesh to the grid with
-    a distance-weighted mean).
+    a distance-weighted mean). With ``processor_type = "transformer"`` the mesh edges are not used
+    either, so the encoder's edge MLP (``encoder.mesh_edge_encoder``) is a third such group.
     """
     unused = ["encoder.h3_nodes"]
     if parameters["model_parameters"].get("decoder", "conv") == "conv":
         unused.append("decoder.node_decoder.")
+    if parameters["model_parameters"].get("processor_type", "gnn") == "transformer":
+        unused.append("encoder.mesh_edge_encoder.")
     stored = sum(p.numel() for p in model.parameters())
     idle = sum(p.numel() for name, p in model.named_parameters() if any(name.startswith(u) for u in unused))
     return {"stored": int(stored), "in_use": int(stored - idle)}
@@ -687,8 +690,11 @@ def prepare_run(parameters, paths_ctx, device, threads=8, use_wandb=False):
     print(f"Target: {describe_target(**settings)}; outputs {output_names(settings['num_classes'])}")
 
     # the loading configuration of all three splits is checked before anything is trained
-    configs = {name: split_data.open_split_cache(specs[name])[1] for name in split_data.SPLITS}
+    caches = {name: split_data.open_split_caches(specs[name]) for name in split_data.SPLITS}
+    configs = {name: caches[name][0][1] for name in split_data.SPLITS}
     split_data.check_same_loading(configs)
+    # a split read from several directories (cached_months.<split>.extra_dirs): their configurations
+    extra_configs = {name: [config for _, config in caches[name][1:]] for name in split_data.SPLITS if len(caches[name]) > 1}
 
     # several GPUs: the training inputs are read straight into shared memory, which the worker
     # processes map (one copy of the inputs in host memory instead of two while they are shared)
@@ -730,6 +736,8 @@ def prepare_run(parameters, paths_ctx, device, threads=8, use_wandb=False):
         "months": {"train": train.months, "val": val.months},
         "cache_configs": configs,
     }
+    if extra_configs:
+        parameters["resolved"]["cache_configs_extra_dirs"] = extra_configs
     model = build_boundary_model(parameters, grid, parameters["resolved"]["n_input_channels"], aux_dim, n_lat, n_lon)
     parameters["resolved"]["n_parameters"] = parameter_counts(model, parameters)
     if optimizer_settings["name"] == "muon":

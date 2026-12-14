@@ -218,6 +218,109 @@ def test_parameter_file_checks():
         split_specs(specs(["2014"]))            # a validation year that is also a training year
     with pytest.raises(ValueError):
         split_specs({"cached_months": {"train": {"dir": "a", "years": ["2013"]}}})
+    # extra_dirs: other cache directories of the same split
+    assert out["train"]["extra_dirs"] == []
+    two = specs(["2016"])
+    two["cached_months"]["train"]["extra_dirs"] = ["c"]
+    assert split_specs(two)["train"]["extra_dirs"] == ["c"]
+    two["cached_months"]["train"]["extra_dirs"] = ["c", "a"]
+    with pytest.raises(ValueError, match="named twice"):
+        split_specs(two)
+    two["cached_months"]["train"]["extra_dirs"] = "c"
+    with pytest.raises(ValueError, match="a list of cache directories"):
+        split_specs(two)
+
+
+def _write_test_cache(cache_dir, data, freq=1, freq_offset=0, time_deltas=(6,)):
+    """A month cache with the soundings ``[freq_offset::freq]`` of each month of ``data`` (what the
+    loader keeps of a month), written with MonthCache.write. Returns its directory."""
+    from gates.data.month_cache import MonthCache
+
+    load = {"freq": freq, "size": 3}
+    if freq_offset:
+        load["freq_offset"] = freq_offset
+    config = {"region": "TESTREGION", "load_data": load, "variables": {"time_deltas": list(time_deltas)},
+              "background": {"detrend": True, "use_aux_bc": False, "aux_indeces": None}}
+    cache = MonthCache(cache_dir, "TESTREGION", config)
+    index = pd.MultiIndex.from_tuples([("x_wind", 3, 0), ("x_wind", 3, 6), ("ctx150_x_wind", 3, 0), ("topog", 0, 0)],
+                                      names=["variable", "levels", "time_delta"])
+    months = pd.DatetimeIndex(data["times"]).month
+    for month in sorted(set(months)):
+        rows = np.flatnonzero(months == month)[freq_offset::freq]
+        times = data["times"][rows]
+        inputs = xr.DataArray(data["inputs"][rows], dims=("fp_time", "lat", "lon", "variable_name"),
+                              coords={"fp_time": times, "lat": np.arange(3), "lon": np.arange(3)})
+        inputs = inputs.assign_coords(xr.Coordinates.from_pandas_multiindex(index, "variable_name"))
+        fp = xr.Dataset({"fp": (("time", "lat", "lon"), np.zeros((len(rows), 3, 3), dtype=np.float32))},
+                        coords={"time": times, "release_lat": ("time", data["lat"][rows]), "release_lon": ("time", data["lon"][rows]),
+                                "lat_coords": (("time", "lat"), data["lat"][rows, None] + np.arange(-1, 2) * 0.25),
+                                "lon_coords": (("time", "lon"), data["lon"][rows, None] + np.arange(-1, 2) * 0.35)})
+        reference = data["reference"][rows]         # one reference per month
+        background = {b: ("time", (data["contributions"][rows, i] - reference).astype(np.float32)) for i, b in enumerate(BOUNDARIES)}
+        background["summed"] = ("time", (data["contributions"][rows].sum(axis=1) - reference).astype(np.float32))
+        cache.write("2015", f"{month:02d}", inputs, fp, xr.Dataset(background, coords={"time": times}), None,
+                    {"domain": "TEST", "fp_pattern": str(cache_dir / "no_footprint_file*.nc")})
+    return cache.dir
+
+
+def test_a_split_merged_from_two_cache_directories_is_the_split_of_every_sounding(tmp_path):
+    """cached_months.<split>.extra_dirs: the two halves of a freq 2 build (freq_offset 0 and 1)
+    give the split of the freq 1 build, sounding for sounding and in time order."""
+    from gates.training.boundary_split_data import load_split, open_split_caches, split_specs
+
+    rng = np.random.default_rng(11)
+    n = 23                                              # odd, and an odd number in January
+    times = np.sort(np.datetime64("2015-01-01T00:00") + rng.choice(59 * 24 * 60, size=n, replace=False).astype("timedelta64[m]"))
+    times = times.astype("datetime64[ns]")
+    january = pd.DatetimeIndex(times).month == 1
+    data = {"times": times, "inputs": rng.normal(size=(n, 3, 3, 4)).astype(np.float32),
+            "contributions": _contributions(n, seed=3), "reference": np.where(january, 1.80e-6, 1.81e-6),
+            "lat": rng.uniform(-35, 7, n), "lon": rng.uniform(-75, -33, n)}
+    full = _write_test_cache(tmp_path, data)
+    even = _write_test_cache(tmp_path, data, freq=2)
+    odd = _write_test_cache(tmp_path, data, freq=2, freq_offset=1)
+    assert len({full, even, odd}) == 3
+
+    def spec(directory, extra=None):
+        train = {"dir": str(directory), "years": ["2015"], "months": ["01", "02"]}
+        if extra is not None:
+            train["extra_dirs"] = [str(d) for d in extra]
+        return split_specs({"cached_months": {"train": train, "val": {"dir": "v", "years": ["2016"]},
+                                              "test": {"dir": "t", "years": ["2017"]}}})["train"]
+
+    background = {"use_auxiliary_bc": False, "auxilary_bc_levels": [4, 5, 6, 7]}
+    whole = load_split("train", spec(full), background, verbose=False)
+    half = load_split("train", spec(even), background, verbose=False)
+    assert len(whole) == n and len(half) == int(january.sum() + 1) // 2 + int((~january).sum() + 1) // 2
+    np.testing.assert_array_equal(whole.inputs, data["inputs"].reshape(n, 9, 4))
+
+    for extra, shared in (([odd], False), ([odd], True)):
+        merged = load_split("train", spec(even, extra), background, verbose=False, shared=shared)
+        np.testing.assert_array_equal(merged.times, whole.times)
+        np.testing.assert_array_equal(merged.inputs, whole.inputs)
+        np.testing.assert_array_equal(merged.release_lat, whole.release_lat)
+        np.testing.assert_array_equal(merged.release_lon, whole.release_lon)
+        np.testing.assert_array_equal(merged.grid_fp.lat_coords.values, whole.grid_fp.lat_coords.values)
+        np.testing.assert_array_equal(merged.grid_fp.time.values, whole.times)
+        # the reference of a month is recovered from the float32 values of the soundings of one
+        # cached month, so the two halves and the whole month agree to rounding only
+        # (1e-12 mol/mol = 0.001 ppb; the test found 1.4e-14)
+        np.testing.assert_allclose(merged.contributions, whole.contributions, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(merged.reference, whole.reference, rtol=0, atol=1e-12)
+        assert merged.months == whole.months == [["2015", "01", int(january.sum()), int(january.sum())],
+                                                  ["2015", "02", int((~january).sum()), int((~january).sum())]]
+        assert (merged.inputs_tensor is not None) == shared
+    # the order of the directories does not matter, and the channels are still chosen by name
+    swapped = load_split("train", spec(odd, [even]), background, rules=[{"variable": "ctx150_*", "levels": None}], verbose=False)
+    np.testing.assert_array_equal(swapped.times, whole.times)
+    np.testing.assert_array_equal(swapped.inputs, whole.inputs[:, :, [0, 1, 3]])
+
+    # a sounding in two directories, and directories that were loaded differently, are refused
+    with pytest.raises(ValueError, match="overlap"):
+        load_split("train", spec(full, [even]), background, verbose=False)
+    other = _write_test_cache(tmp_path, data, freq=2, freq_offset=1, time_deltas=(6, 12))
+    with pytest.raises(ValueError, match="loaded differently"):
+        open_split_caches(spec(even, [other]))
 
 
 def test_scale_inputs_matches_the_scaler_transform():
